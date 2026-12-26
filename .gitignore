@@ -1,0 +1,63 @@
+# macOS & OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Blood core build artifacts & caches
+core/dist/
+.blood/
+*.blood-cache
+
+# Swift / SwiftPM / Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM
+*.dSYM.zip
+*.xcarchive
+*.xcuserstate
+
+# Local SQLite databases
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Web / Node / Vite
+node_modules/
+web/dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Sync server runtime data
+sync-server/data/
+sync-server/*.jsonl

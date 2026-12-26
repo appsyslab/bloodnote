@@ -1,0 +1,213 @@
+// Deterministic LWW-Element-Set CRDT merge engine.
+// Laws guaranteed for all entities:
+//   - Commutative:  merge(a, b) == merge(b, a)
+//   - Associative:  merge(merge(a, b), c) == merge(a, merge(b, c))
+//   - Idempotent:   merge(a, a) == a
+//   - Tombstone-aware: on equal HLC, deleted=true wins deterministically.
+
+pub fn lww_wins(incoming_hlc: str, incoming_deleted: bool, existing_hlc: str, existing_deleted: bool) -> bool {
+    let cmp = compare_str(incoming_hlc, existing_hlc)
+    if cmp > 0 {
+        true
+    } else if cmp < 0 {
+        false
+    } else {
+        incoming_deleted && !existing_deleted
+    }
+}
+
+priv fn merge_folder_into(mut out: Vec<Folder>, move item: Folder) {
+    let target_id = item.id.clone()
+    let inc_hlc = item.hlc.clone()
+    let inc_del = item.deleted
+    for i in 0..out.len() {
+        if out[i].id == target_id {
+            if lww_wins(inc_hlc, inc_del, out[i].hlc, out[i].deleted) {
+                let _ = try std.Vec.replace(mut out, i, move item)
+            }
+            return
+        }
+    }
+    out.push(move item)
+}
+
+priv fn merge_note_into(mut out: Vec<Note>, move item: Note) {
+    let target_id = item.id.clone()
+    let inc_hlc = item.hlc.clone()
+    let inc_del = item.deleted
+    for i in 0..out.len() {
+        if out[i].id == target_id {
+            if lww_wins(inc_hlc, inc_del, out[i].hlc, out[i].deleted) {
+                let _ = try std.Vec.replace(mut out, i, move item)
+            }
+            return
+        }
+    }
+    out.push(move item)
+}
+
+priv fn merge_habit_into(mut out: Vec<Habit>, move item: Habit) {
+    let target_id = item.id.clone()
+    let inc_hlc = item.hlc.clone()
+    let inc_del = item.deleted
+    for i in 0..out.len() {
+        if out[i].id == target_id {
+            if lww_wins(inc_hlc, inc_del, out[i].hlc, out[i].deleted) {
+                let _ = try std.Vec.replace(mut out, i, move item)
+            }
+            return
+        }
+    }
+    out.push(move item)
+}
+
+priv fn merge_habit_log_into(mut out: Vec<HabitLog>, move item: HabitLog) {
+    let target_id = item.id.clone()
+    let inc_hlc = item.hlc.clone()
+    let inc_del = item.deleted
+    for i in 0..out.len() {
+        if out[i].id == target_id {
+            if lww_wins(inc_hlc, inc_del, out[i].hlc, out[i].deleted) {
+                let _ = try std.Vec.replace(mut out, i, move item)
+            }
+            return
+        }
+    }
+    out.push(move item)
+}
+
+priv fn merge_todo_list_into(mut out: Vec<TodoList>, move item: TodoList) {
+    let target_id = item.id.clone()
+    let inc_hlc = item.hlc.clone()
+    let inc_del = item.deleted
+    for i in 0..out.len() {
+        if out[i].id == target_id {
+            if lww_wins(inc_hlc, inc_del, out[i].hlc, out[i].deleted) {
+                let _ = try std.Vec.replace(mut out, i, move item)
+            }
+            return
+        }
+    }
+    out.push(move item)
+}
+
+priv fn merge_todo_into(mut out: Vec<TodoItem>, move item: TodoItem) {
+    let target_id = item.id.clone()
+    let inc_hlc = item.hlc.clone()
+    let inc_del = item.deleted
+    for i in 0..out.len() {
+        if out[i].id == target_id {
+            if lww_wins(inc_hlc, inc_del, out[i].hlc, out[i].deleted) {
+                let _ = try std.Vec.replace(mut out, i, move item)
+            }
+            return
+        }
+    }
+    out.push(move item)
+}
+
+priv fn ord_str(a: str, b: str) -> Ordering {
+    let c = compare_str(a, b)
+    if c < 0 {
+        .Less
+    } else if c > 0 {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn sort_state_by_id(mut s: AppState) {
+    s.folders.sort_by { a, b => ord_str(a.id, b.id) }
+    s.notes.sort_by { a, b => ord_str(a.id, b.id) }
+    s.habits.sort_by { a, b => ord_str(a.id, b.id) }
+    s.habit_logs.sort_by { a, b => ord_str(a.id, b.id) }
+    s.todo_lists.sort_by { a, b => ord_str(a.id, b.id) }
+    s.todos.sort_by { a, b => ord_str(a.id, b.id) }
+}
+
+/// Deterministic merge of two full AppState snapshots.
+pub fn merge_state(local: AppState, remote: AppState) -> AppState {
+    let folders: Vec<Folder> = []
+    for f in local.folders { merge_folder_into(mut folders, f.clone()) }
+    for f in remote.folders { merge_folder_into(mut folders, f.clone()) }
+
+    let notes: Vec<Note> = []
+    for n in local.notes { merge_note_into(mut notes, n.clone()) }
+    for n in remote.notes { merge_note_into(mut notes, n.clone()) }
+
+    let habits: Vec<Habit> = []
+    for h in local.habits { merge_habit_into(mut habits, h.clone()) }
+    for h in remote.habits { merge_habit_into(mut habits, h.clone()) }
+
+    let habit_logs: Vec<HabitLog> = []
+    for l in local.habit_logs { merge_habit_log_into(mut habit_logs, l.clone()) }
+    for l in remote.habit_logs { merge_habit_log_into(mut habit_logs, l.clone()) }
+
+    let todo_lists: Vec<TodoList> = []
+    for tl in local.todo_lists { merge_todo_list_into(mut todo_lists, tl.clone()) }
+    for tl in remote.todo_lists { merge_todo_list_into(mut todo_lists, tl.clone()) }
+
+    let todos: Vec<TodoItem> = []
+    for t in local.todos { merge_todo_into(mut todos, t.clone()) }
+    for t in remote.todos { merge_todo_into(mut todos, t.clone()) }
+
+    let clock = if local.clock > remote.clock { local.clock } else { remote.clock }
+    let merged = AppState {
+        folders
+        notes
+        habits
+        habit_logs
+        todo_lists
+        todos
+        clock
+    }
+    sort_state_by_id(mut merged)
+    merged
+}
+
+/// Applies a remote Delta envelope onto local AppState deterministically.
+pub fn merge_delta(local: AppState, delta: Delta) -> AppState {
+    let state = local.clone()
+    for entry in delta.entries {
+        if entry.entity == "folder" {
+            if (try std.json.decode<Folder>(entry.payload)) is .Ok(f) {
+                merge_folder_into(mut state.folders, move f)
+            }
+        } else if entry.entity == "note" {
+            if (try std.json.decode<Note>(entry.payload)) is .Ok(n) {
+                merge_note_into(mut state.notes, move n)
+            }
+        } else if entry.entity == "habit" {
+            if (try std.json.decode<Habit>(entry.payload)) is .Ok(h) {
+                merge_habit_into(mut state.habits, move h)
+            }
+        } else if entry.entity == "habit_log" {
+            if (try std.json.decode<HabitLog>(entry.payload)) is .Ok(l) {
+                merge_habit_log_into(mut state.habit_logs, move l)
+            }
+        } else if entry.entity == "todo_list" {
+            if (try std.json.decode<TodoList>(entry.payload)) is .Ok(tl) {
+                merge_todo_list_into(mut state.todo_lists, move tl)
+            }
+        } else if entry.entity == "todo" {
+            if (try std.json.decode<TodoItem>(entry.payload)) is .Ok(t) {
+                merge_todo_into(mut state.todos, move t)
+            }
+        }
+    }
+    sort_state_by_id(mut state)
+    state
+}
+
+/// Decodes `remote_json` as either a full `AppState` snapshot or a `Delta`
+/// envelope and merges it into `local`.
+pub fn merge_json(local: AppState, remote_json: str) -> Result<AppState, str> {
+    if (try std.json.decode<Delta>(remote_json)) is .Ok(delta) {
+        return .Ok(merge_delta(local, delta))
+    }
+    match (try std.json.decode<AppState>(remote_json)) {
+        .Ok(remote) => .Ok(merge_state(local, remote))
+        .Err(_) => .Err("invalid remote state or delta JSON")
+    }
+}

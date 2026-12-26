@@ -1,0 +1,108 @@
+// Stateless, thread-safe C-ABI and WebAssembly boundary matching CONTRACT.md.
+// All functions take borrowed byte slices and write JSON responses into `out`.
+// Return codes:
+//   >= 0 : bytes written into `out`
+//   -1   : bad UTF-8 or invalid JSON input
+//   -2   : output buffer too small
+//   -3   : invalid command
+
+priv fn write_bytes(text: str, mut out: [u8]) -> i32 {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > out.len() {
+        return -2
+    }
+    for i in 0..bytes.len() {
+        out[i] = bytes[i]
+    }
+    bytes.len().to_i32()
+}
+
+priv fn decode_state(raw: str) -> Option<AppState> {
+    if raw.trim().is_empty() {
+        return .Some(empty_state())
+    }
+    (try std.json.decode<AppState>(raw)).ok()
+}
+
+@export("companion_version")
+pub fn companion_version() -> i32 {
+    1
+}
+
+@export("companion_dispatch")
+pub fn companion_dispatch(state_in: [u8], cmd_in: [u8], mut out: [u8]) -> i32 {
+    let .Ok(state_str) = try std.text.from_utf8_slice(state_in) else {
+        return -1
+    }
+    let .Ok(cmd_str) = try std.text.from_utf8_slice(cmd_in) else {
+        return -1
+    }
+    let .Some(state) = decode_state(state_str) else {
+        return -1
+    }
+    let resp = dispatch_command(state, cmd_str)
+    let json = std.json.encode(resp)
+    if !resp.ok {
+        let written = write_bytes(json, mut out)
+        if written < 0 {
+            return written
+        }
+        return -3
+    }
+    write_bytes(json, mut out)
+}
+
+@export("companion_merge")
+pub fn companion_merge(local_state: [u8], remote_delta: [u8], mut out: [u8]) -> i32 {
+    let .Ok(local_str) = try std.text.from_utf8_slice(local_state) else {
+        return -1
+    }
+    let .Ok(remote_str) = try std.text.from_utf8_slice(remote_delta) else {
+        return -1
+    }
+    let .Some(local) = decode_state(local_str) else {
+        return -1
+    }
+    match merge_json(local, remote_str) {
+        .Ok(merged) => {
+            let json = std.json.encode(merged)
+            write_bytes(json, mut out)
+        }
+        .Err(_) => -1
+    }
+}
+
+@export("companion_search")
+pub fn companion_search(state_in: [u8], query: [u8], mut out: [u8]) -> i32 {
+    let .Ok(state_str) = try std.text.from_utf8_slice(state_in) else {
+        return -1
+    }
+    let .Ok(query_str) = try std.text.from_utf8_slice(query) else {
+        return -1
+    }
+    let .Some(state) = decode_state(state_str) else {
+        return -1
+    }
+    let result = search_state(state, query_str)
+    write_bytes(std.json.encode(result), mut out)
+}
+
+@export("companion_habit_stats")
+pub fn companion_habit_stats(state_in: [u8], today_key: [u8], mut out: [u8]) -> i32 {
+    let .Ok(state_str) = try std.text.from_utf8_slice(state_in) else {
+        return -1
+    }
+    let .Ok(today_str) = try std.text.from_utf8_slice(today_key) else {
+        return -1
+    }
+    let .Some(state) = decode_state(state_str) else {
+        return -1
+    }
+    let stats = compute_all_habit_stats(state, today_str)
+    let resp = HabitStatsResponse {
+        ok: true
+        today_key: today_str
+        habit_stats: stats
+    }
+    write_bytes(std.json.encode(resp), mut out)
+}

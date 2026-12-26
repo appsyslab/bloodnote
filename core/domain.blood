@@ -1,0 +1,1216 @@
+// Pure domain models, HLC timestamps, calendar math, streak calculator,
+// Markdown checklist helpers, search, and command dispatch for Bloodnote.
+// Zero OS dependencies — deterministic across native Apple & WebAssembly.
+
+@derive(std.Json, Eq)
+pub struct Folder {
+    pub id: str
+    pub name: str
+    pub icon: str
+    pub sort_order: i64
+    pub updated_at: str
+    pub hlc: str
+    pub deleted: bool
+}
+
+@derive(std.Json, Eq)
+pub struct Note {
+    pub id: str
+    pub folder_id: Option<str>
+    pub title: str
+    pub body_md: str
+    pub tags: Vec<str>
+    pub pinned: bool
+    pub updated_at: str
+    pub hlc: str
+    pub deleted: bool
+}
+
+@derive(std.Json, Eq)
+pub struct Habit {
+    pub id: str
+    pub name: str
+    pub icon: str
+    pub color: str
+    pub cadence: str
+    pub target_per_period: i64
+    pub archived: bool
+    pub updated_at: str
+    pub hlc: str
+    pub deleted: bool
+}
+
+@derive(std.Json, Eq)
+pub struct HabitLog {
+    pub id: str
+    pub habit_id: str
+    pub day_key: str
+    pub count: i64
+    pub updated_at: str
+    pub hlc: str
+    pub deleted: bool
+}
+
+@derive(std.Json, Eq)
+pub struct TodoList {
+    pub id: str
+    pub name: str
+    pub icon: str
+    pub color: str
+    pub sort_order: i64
+    pub updated_at: str
+    pub hlc: str
+    pub deleted: bool
+}
+
+@derive(std.Json, Eq)
+pub struct TodoItem {
+    pub id: str
+    pub list_id: str
+    pub text: str
+    pub done: bool
+    pub priority: str
+    pub due_day: Option<str>
+    pub sort_order: i64
+    pub updated_at: str
+    pub hlc: str
+    pub deleted: bool
+}
+
+@derive(std.Json, Eq)
+pub struct AppState {
+    pub folders: Vec<Folder>
+    pub notes: Vec<Note>
+    pub habits: Vec<Habit>
+    pub habit_logs: Vec<HabitLog>
+    pub todo_lists: Vec<TodoList>
+    pub todos: Vec<TodoItem>
+    pub clock: u64
+}
+
+@derive(std.Json)
+pub struct HabitStats {
+    pub habit_id: str
+    pub current_streak: i64
+    pub best_streak: i64
+    pub completed_today: bool
+    pub total_completions: i64
+    pub completion_rate_30d: f64
+}
+
+@derive(std.Json)
+pub struct DeltaEntry {
+    pub entity: str
+    pub id: str
+    pub hlc: str
+    pub deleted: bool
+    pub payload: str
+}
+
+@derive(std.Json)
+pub struct Delta {
+    pub hlc: str
+    pub entries: Vec<DeltaEntry>
+}
+
+@derive(std.Json)
+pub struct SearchHit {
+    pub kind: str
+    pub id: str
+    pub title: str
+    pub snippet: str
+}
+
+@derive(std.Json)
+pub struct SearchResult {
+    pub ok: bool
+    pub query: str
+    pub hits: Vec<SearchHit>
+}
+
+@derive(std.Json)
+pub struct HabitStatsResponse {
+    pub ok: bool
+    pub today_key: str
+    pub habit_stats: Vec<HabitStats>
+}
+
+@derive(std.Json)
+pub struct DispatchResponse {
+    pub ok: bool
+    pub state: AppState
+    pub delta: Delta
+    pub habit_stats: Vec<HabitStats>
+    pub error: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChecklistProgress {
+    pub done: u64
+    pub total: u64
+}
+
+pub struct DomainError {
+    pub message: str
+}
+
+// ---------------------------------------------------------------------------
+// Empty constructors
+// ---------------------------------------------------------------------------
+
+pub fn empty_state() -> AppState {
+    AppState {
+        folders: []
+        notes: []
+        habits: []
+        habit_logs: []
+        todo_lists: []
+        todos: []
+        clock: 0
+    }
+}
+
+pub fn empty_delta(hlc: str) -> Delta {
+    Delta {
+        hlc: hlc.clone()
+        entries: []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HLC timestamp helpers (lexicographically ordered)
+// ---------------------------------------------------------------------------
+
+pub fn format_counter_4(n: u64) -> str {
+    let clamped: u64 = n % 10000
+    if clamped < 10 {
+        "000$clamped"
+    } else if clamped < 100 {
+        "00$clamped"
+    } else if clamped < 1000 {
+        "0$clamped"
+    } else {
+        "$clamped"
+    }
+}
+
+pub fn format_hlc(iso_ts: str, counter: u64, device_id: str) -> str {
+    let pad = format_counter_4(counter)
+    "$iso_ts#$pad#$device_id"
+}
+
+pub fn compare_str(a: str, b: str) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let min_len = if na < nb { na } else { nb }
+    let mut_res: i64 = 0
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return -1
+        }
+        if ba > bb {
+            return 1
+        }
+    }
+    if na < nb {
+        -1
+    } else if na > nb {
+        1
+    } else {
+        mut_res
+    }
+}
+
+pub fn hlc_gt(a: str, b: str) -> bool {
+    compare_str(a, b) > 0
+}
+
+// ---------------------------------------------------------------------------
+// ASCII case-folding & substring search
+// ---------------------------------------------------------------------------
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    let h = to_ascii_lower(haystack)
+    let n = to_ascii_lower(needle)
+    h.contains(n)
+}
+
+pub fn today_from_iso(iso: str) -> str {
+    if iso.len() >= 10 {
+        let slice: view str = iso[0..10]
+        slice.to_owned()
+    } else {
+        "1970-01-01"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Proleptic Gregorian calendar math (DST-free, deterministic)
+// Based on Howard Hinnant's days_from_civil algorithm.
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn parse_digits(s: str, start: u64, count: u64) -> Option<i64> {
+    if start + count > s.len() {
+        return .None
+    }
+    let val: i64 = 0
+    for i in start..(start + count) {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        val = val * 10 + (b - 48).to_i64()
+    }
+    .Some(val)
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 => 31
+        2 => if is_leap_year(y) { 29 } else { 28 }
+        3 => 31
+        4 => 30
+        5 => 31
+        6 => 30
+        7 => 31
+        8 => 31
+        9 => 30
+        10 => 31
+        11 => 30
+        12 => 31
+        _ => 0
+    }
+}
+
+/// Converts "YYYY-MM-DD" to integer days since 1970-01-01 (Unix epoch day 0).
+pub fn parse_day_key(key: str) -> Option<i64> {
+    if key.len() < 10 {
+        return .None
+    }
+    if key.byte(4) != 45 || key.byte(7) != 45 {
+        return .None
+    }
+    let .Some(y_raw) = parse_digits(key, 0, 4) else { return .None }
+    let .Some(m) = parse_digits(key, 5, 2) else { return .None }
+    let .Some(d) = parse_digits(key, 8, 2) else { return .None }
+    if m < 1 || m > 12 {
+        return .None
+    }
+    let max_d = days_in_month(y_raw, m)
+    if d < 1 || d > max_d {
+        return .None
+    }
+    let y = if m <= 2 { y_raw - 1 } else { y_raw }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    .Some(era * 146097 + doe - 719468)
+}
+
+/// Returns day of week: 0=Sun, 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat.
+/// Unix epoch 1970-01-01 (day 0) was Thursday (4).
+pub fn day_of_week(epoch_day: i64) -> i64 {
+    let raw = (epoch_day + 4) % 7
+    if raw < 0 { raw + 7 } else { raw }
+}
+
+pub fn is_weekday(epoch_day: i64) -> bool {
+    let dow = day_of_week(epoch_day)
+    dow >= 1 && dow <= 5
+}
+
+priv fn contains_day(days: [i64], target: i64) -> bool {
+    for d in days {
+        if d == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dedup_sorted(sorted: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let has_prev = false
+    let prev: i64 = 0
+    for d in sorted {
+        if !has_prev || d != prev {
+            out.push(d)
+            prev = d
+            has_prev = true
+        }
+    }
+    out
+}
+
+priv fn is_expected_day(cadence: str, epoch_day: i64) -> bool {
+    if cadence == "weekdays" {
+        is_weekday(epoch_day)
+    } else {
+        true
+    }
+}
+
+priv fn prev_expected_day(cadence: str, epoch_day: i64) -> i64 {
+    let d = epoch_day - 1
+    if cadence == "weekdays" {
+        loop (cur: i64 = d) {
+            if is_weekday(cur) {
+                break cur
+            }
+            continue(cur - 1)
+        }
+    } else {
+        d
+    }
+}
+
+/// Computes deterministic habit stats from immutable HabitLog entries.
+pub fn compute_habit_stats(habit: Habit, logs: [HabitLog], today_key: str) -> HabitStats {
+    let .Some(today) = parse_day_key(today_key) else {
+        return HabitStats {
+            habit_id: habit.id.clone()
+            current_streak: 0
+            best_streak: 0
+            completed_today: false
+            total_completions: 0
+            completion_rate_30d: 0.0
+        }
+    }
+
+    let raw_days: Vec<i64> = []
+    let total_completions: i64 = 0
+    for log in logs {
+        if !log.deleted && log.habit_id == habit.id && log.count > 0 {
+            if parse_day_key(log.day_key) is .Some(day_num) {
+                raw_days.push(day_num)
+                total_completions += log.count
+            }
+        }
+    }
+
+    raw_days.sort()
+    let unique = dedup_sorted(raw_days.view_of())
+    let completed_today = contains_day(unique.view_of(), today)
+
+    // Current streak: walk backwards from today (or previous expected day if today not yet done)
+    let current_streak: i64 = 0
+    if habit.cadence == "weekly" {
+        // Count consecutive 7-day rolling buckets backwards from today that have >= 1 completion
+        let window_end = today
+        loop (we: i64 = window_end, streak: i64 = 0) {
+            let ws = we - 6
+            let hits: i64 = 0
+            for d in unique {
+                if d >= ws && d <= we {
+                    hits += 1
+                }
+            }
+            let target = if habit.target_per_period > 0 { habit.target_per_period } else { 1 }
+            if hits >= target {
+                continue(we - 7, streak + 1)
+            } else if streak == 0 && we == today {
+                // Allow current week to still be in progress: check previous week
+                continue(we - 7, 0)
+            } else {
+                current_streak = streak
+                break
+            }
+        }
+    } else {
+        let start = if completed_today {
+            today
+        } else {
+            prev_expected_day(habit.cadence, today)
+        }
+        loop (cur: i64 = start, streak: i64 = 0) {
+            if contains_day(unique.view_of(), cur) {
+                continue(prev_expected_day(habit.cadence, cur), streak + 1)
+            } else {
+                current_streak = streak
+                break
+            }
+        }
+    }
+
+    // Best streak across all logged days
+    let best_streak: i64 = 0
+    if habit.cadence == "weekly" {
+        let seen_weeks: Vec<i64> = []
+        for d in unique {
+            let wk = if d >= 0 { (d + 3) / 7 } else { (d - 3) / 7 }
+            seen_weeks.push(wk)
+        }
+        let run: i64 = 0
+        let has_p = false
+        let prev_wk: i64 = 0
+        for wk in seen_weeks {
+            if !has_p {
+                run = 1
+                prev_wk = wk
+                has_p = true
+            } else if wk == prev_wk {
+                continue
+            } else if wk == prev_wk + 1 {
+                run += 1
+                prev_wk = wk
+            } else {
+                run = 1
+                prev_wk = wk
+            }
+            if run > best_streak {
+                best_streak = run
+            }
+        }
+    } else {
+        let run: i64 = 0
+        let has_p = false
+        let prev_d: i64 = 0
+        for d in unique {
+            if habit.cadence == "weekdays" && !is_weekday(d) {
+                continue
+            }
+            if !has_p {
+                run = 1
+                prev_d = d
+                has_p = true
+            } else if prev_expected_day(habit.cadence, d) == prev_d {
+                run += 1
+                prev_d = d
+            } else {
+                run = 1
+                prev_d = d
+            }
+            if run > best_streak {
+                best_streak = run
+            }
+        }
+    }
+
+    // 30-day completion rate within [today - 29, today]
+    let window_start = today - 29
+    let done_in_30: i64 = 0
+    let expected_in_30: i64 = 0
+    for offset in 0..30 {
+        let d = window_start + offset.to_i64()
+        if is_expected_day(habit.cadence, d) {
+            expected_in_30 += 1
+            if contains_day(unique.view_of(), d) {
+                done_in_30 += 1
+            }
+        }
+    }
+
+    let rate: f64 = if habit.cadence == "weekly" {
+        let target = if habit.target_per_period > 0 { habit.target_per_period } else { 1 }
+        let denom = (4 * target).to_f64()
+        let raw = done_in_30.to_f64() / denom
+        if raw > 1.0 { 1.0 } else { raw }
+    } else if expected_in_30 > 0 {
+        done_in_30.to_f64() / expected_in_30.to_f64()
+    } else {
+        0.0
+    }
+
+    HabitStats {
+        habit_id: habit.id.clone()
+        current_streak
+        best_streak
+        completed_today
+        total_completions
+        completion_rate_30d: rate
+    }
+}
+
+pub fn compute_all_habit_stats(state: AppState, today_key: str) -> Vec<HabitStats> {
+    let out: Vec<HabitStats> = []
+    for h in state.habits {
+        if !h.deleted {
+            out.push(compute_habit_stats(h, state.habit_logs.view_of(), today_key))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Markdown checklist & tag helpers
+// ---------------------------------------------------------------------------
+
+pub fn count_checklist_items(body_md: str) -> ChecklistProgress {
+    let lines = body_md.lines()
+    let done: u64 = 0
+    let total: u64 = 0
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("- [x] ") || t.starts_with("- [X] ") || t == "- [x]" || t == "- [X]" {
+            done += 1
+            total += 1
+        } else if t.starts_with("- [ ] ") || t == "- [ ]" {
+            total += 1
+        }
+    }
+    ChecklistProgress { done, total }
+}
+
+pub fn toggle_checklist_line(body_md: str, line_index: u64) -> str {
+    let lines = body_md.lines()
+    let out: Vec<str> = []
+    let idx: u64 = 0
+    for line in lines {
+        if idx == line_index {
+            if line.contains("- [ ]") {
+                out.push(line.replace("- [ ]", "- [x]"))
+            } else if line.contains("- [x]") {
+                out.push(line.replace("- [x]", "- [ ]"))
+            } else if line.contains("- [X]") {
+                out.push(line.replace("- [X]", "- [ ]"))
+            } else {
+                out.push(line.clone())
+            }
+        } else {
+            out.push(line.clone())
+        }
+        idx += 1
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn normalize_tag(tag: str) -> str {
+    let trimmed = tag.trim()
+    let no_hash = if trimmed.starts_with("#") {
+        let rest: view str = trimmed[1..]
+        rest.to_owned()
+    } else {
+        trimmed
+    }
+    to_ascii_lower(no_hash)
+}
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
+
+pub fn search_state(state: AppState, query: str) -> SearchResult {
+    let q = query.trim()
+    let hits: Vec<SearchHit> = []
+    if !q.is_empty() {
+        for n in state.notes {
+            if n.deleted {
+                continue
+            }
+            let tag_hit = false
+            for t in n.tags {
+                if contains_ci(t, q) {
+                    tag_hit = true
+                }
+            }
+            if contains_ci(n.title, q) || contains_ci(n.body_md, q) || tag_hit {
+                let snippet = if n.body_md.len() > 100 {
+                    let s: view str = n.body_md[0..n.body_md.floor_char_boundary(100)]
+                    s.to_owned()
+                } else {
+                    n.body_md.clone()
+                }
+                hits.push(SearchHit {
+                    kind: "note"
+                    id: n.id.clone()
+                    title: n.title.clone()
+                    snippet
+                })
+            }
+        }
+        for todo in state.todos {
+            if todo.deleted {
+                continue
+            }
+            if contains_ci(todo.text, q) {
+                hits.push(SearchHit {
+                    kind: "todo"
+                    id: todo.id.clone()
+                    title: todo.text.clone()
+                    snippet: todo.priority.clone()
+                })
+            }
+        }
+    }
+    SearchResult {
+        ok: true
+        query: q
+        hits
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Seed workspace
+// ---------------------------------------------------------------------------
+
+pub fn seed_state(now_iso: str, device_id: str) -> AppState {
+    let h1 = format_hlc(now_iso, 1, device_id)
+    let today = today_from_iso(now_iso)
+    AppState {
+        folders: [
+            Folder { id: "fld-inbox", name: "Inbox", icon: "tray", sort_order: 0, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            Folder { id: "fld-work", name: "Work", icon: "briefcase", sort_order: 1, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            Folder { id: "fld-personal", name: "Personal", icon: "sparkles", sort_order: 2, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+        ]
+        notes: [
+            Note {
+                id: "note-welcome"
+                folder_id: .Some("fld-inbox")
+                title: "Welcome to Bloodnote"
+                body_md: "# Offline-first, CRDT-synced\n\nAll domain logic runs in a pure **Blood core**.\n\n- [x] Compile pure Hexagonal core\n- [x] Add LWW-Element-Set CRDT merge\n- [ ] Sync across Mac, iPhone, and Web"
+                tags: ["welcome", "architecture"]
+                pinned: true
+                updated_at: now_iso.clone()
+                hlc: h1.clone()
+                deleted: false
+            }
+            Note {
+                id: "note-sync"
+                folder_id: .Some("fld-work")
+                title: "Sync Protocol Notes"
+                body_md: "Encrypted deltas flow through `/sync-server`.\n\n- [x] Hybrid Logical Clocks (HLC)\n- [ ] Periodic snapshot compaction"
+                tags: ["sync", "crdt"]
+                pinned: false
+                updated_at: now_iso.clone()
+                hlc: h1.clone()
+                deleted: false
+            }
+        ]
+        habits: [
+            Habit { id: "hab-write", name: "Daily Journal", icon: "pen", color: "#F59E0B", cadence: "daily", target_per_period: 1, archived: false, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            Habit { id: "hab-walk", name: "Morning Walk", icon: "sun", color: "#10B981", cadence: "daily", target_per_period: 1, archived: false, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            Habit { id: "hab-focus", name: "Deep Work Block", icon: "bolt", color: "#6366F1", cadence: "weekdays", target_per_period: 1, archived: false, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+        ]
+        habit_logs: [
+            HabitLog { id: "log-write-$today", habit_id: "hab-write", day_key: today.clone(), count: 1, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+        ]
+        todo_lists: [
+            TodoList { id: "list-inbox", name: "Inbox", icon: "checklist", color: "#6366F1", sort_order: 0, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            TodoList { id: "list-groceries", name: "Groceries", icon: "cart", color: "#10B981", sort_order: 1, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+        ]
+        todos: [
+            TodoItem { id: "todo-1", list_id: "list-inbox", text: "Review Bloodnote architecture", done: true, priority: "high", due_day: .Some(today.clone()), sort_order: 0, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            TodoItem { id: "todo-2", list_id: "list-inbox", text: "Test offline CRDT convergence", done: false, priority: "medium", due_day: .Some(today.clone()), sort_order: 1, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            TodoItem { id: "todo-3", list_id: "list-groceries", text: "Coffee beans & oat milk", done: false, priority: "low", due_day: .None, sort_order: 0, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+        ]
+        clock: 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command envelope decoding & dispatch
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct IdPayload {
+    pub id: str
+}
+
+@derive(std.Json)
+pub struct ToggleHabitLogPayload {
+    pub habit_id: str
+    pub day_key: str
+}
+
+@derive(std.Json)
+pub struct FolderUpsertPayload {
+    pub id: str
+    pub name: str
+    pub icon: str
+    pub sort_order: i64
+}
+
+@derive(std.Json)
+pub struct NoteUpsertPayload {
+    pub id: str
+    pub folder_id: Option<str>
+    pub title: str
+    pub body_md: str
+    pub tags: Vec<str>
+    pub pinned: bool
+}
+
+@derive(std.Json)
+pub struct HabitUpsertPayload {
+    pub id: str
+    pub name: str
+    pub icon: str
+    pub color: str
+    pub cadence: str
+    pub target_per_period: i64
+    pub archived: bool
+}
+
+@derive(std.Json)
+pub struct TodoListUpsertPayload {
+    pub id: str
+    pub name: str
+    pub icon: str
+    pub color: str
+    pub sort_order: i64
+}
+
+@derive(std.Json)
+pub struct TodoUpsertPayload {
+    pub id: str
+    pub list_id: str
+    pub text: str
+    pub done: bool
+    pub priority: str
+    pub due_day: Option<str>
+    pub sort_order: i64
+}
+
+priv fn err_response(state: AppState, msg: str) -> DispatchResponse {
+    DispatchResponse {
+        ok: false
+        state: state.clone()
+        delta: empty_delta("")
+        habit_stats: []
+        error: .Some(msg.clone())
+    }
+}
+
+priv fn ok_response(state: AppState, move delta: Delta, today_key: str) -> DispatchResponse {
+    let stats = compute_all_habit_stats(state, today_key)
+    DispatchResponse {
+        ok: true
+        state: state.clone()
+        delta
+        habit_stats: stats
+        error: .None
+    }
+}
+
+priv fn json_str_field(raw: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let f = try cur.field(key)
+    match f {
+        .Ok(c) => (try c.as_str()).ok()
+        .Err(_) => .None
+    }
+}
+
+priv fn json_payload_slice(raw: str) -> Option<str> {
+    let needle = "\"payload\""
+    let idx = try raw.find(needle)
+    let .Ok(start_key) = idx else { return .None }
+    let after_key = start_key + needle.len()
+    let colon_rel = try raw[after_key..].find(":")
+    let .Ok(off) = colon_rel else { return .None }
+    let pos = after_key + off + 1
+    // Skip whitespace
+    let cur: u64 = pos
+    loop (i: u64 = cur) {
+        if i >= raw.len() {
+            return .None
+        }
+        let b = raw.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            continue(i + 1)
+        }
+        cur = i
+        break
+    }
+    if raw.byte(cur) != 123 {
+        return .None
+    }
+    // Match balanced braces respecting strings
+    let depth: i64 = 0
+    let in_str = false
+    let escaped = false
+    for i in cur..raw.len() {
+        let b = raw.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_str = false
+            }
+        } else if b == 34 {
+            in_str = true
+        } else if b == 123 {
+            depth += 1
+        } else if b == 125 {
+            depth -= 1
+            if depth == 0 {
+                let slice: view str = raw[cur..(i + 1)]
+                return .Some(slice.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn upsert_folder_in(mut state: AppState, move f: Folder) -> DeltaEntry {
+    let encoded = std.json.encode(f)
+    let entry = DeltaEntry { entity: "folder", id: f.id.clone(), hlc: f.hlc.clone(), deleted: f.deleted, payload: encoded }
+    let target_id = f.id.clone()
+    for i in 0..state.folders.len() {
+        if state.folders[i].id == target_id {
+            let _ = try std.Vec.replace(mut state.folders, i, move f)
+            return entry
+        }
+    }
+    state.folders.push(move f)
+    entry
+}
+
+priv fn upsert_note_in(mut state: AppState, move n: Note) -> DeltaEntry {
+    let encoded = std.json.encode(n)
+    let entry = DeltaEntry { entity: "note", id: n.id.clone(), hlc: n.hlc.clone(), deleted: n.deleted, payload: encoded }
+    let target_id = n.id.clone()
+    for i in 0..state.notes.len() {
+        if state.notes[i].id == target_id {
+            let _ = try std.Vec.replace(mut state.notes, i, move n)
+            return entry
+        }
+    }
+    state.notes.push(move n)
+    entry
+}
+
+priv fn upsert_habit_in(mut state: AppState, move h: Habit) -> DeltaEntry {
+    let encoded = std.json.encode(h)
+    let entry = DeltaEntry { entity: "habit", id: h.id.clone(), hlc: h.hlc.clone(), deleted: h.deleted, payload: encoded }
+    let target_id = h.id.clone()
+    for i in 0..state.habits.len() {
+        if state.habits[i].id == target_id {
+            let _ = try std.Vec.replace(mut state.habits, i, move h)
+            return entry
+        }
+    }
+    state.habits.push(move h)
+    entry
+}
+
+priv fn upsert_habit_log_in(mut state: AppState, move l: HabitLog) -> DeltaEntry {
+    let encoded = std.json.encode(l)
+    let entry = DeltaEntry { entity: "habit_log", id: l.id.clone(), hlc: l.hlc.clone(), deleted: l.deleted, payload: encoded }
+    let target_id = l.id.clone()
+    for i in 0..state.habit_logs.len() {
+        if state.habit_logs[i].id == target_id {
+            let _ = try std.Vec.replace(mut state.habit_logs, i, move l)
+            return entry
+        }
+    }
+    state.habit_logs.push(move l)
+    entry
+}
+
+priv fn upsert_todo_list_in(mut state: AppState, move tl: TodoList) -> DeltaEntry {
+    let encoded = std.json.encode(tl)
+    let entry = DeltaEntry { entity: "todo_list", id: tl.id.clone(), hlc: tl.hlc.clone(), deleted: tl.deleted, payload: encoded }
+    let target_id = tl.id.clone()
+    for i in 0..state.todo_lists.len() {
+        if state.todo_lists[i].id == target_id {
+            let _ = try std.Vec.replace(mut state.todo_lists, i, move tl)
+            return entry
+        }
+    }
+    state.todo_lists.push(move tl)
+    entry
+}
+
+priv fn upsert_todo_in(mut state: AppState, move t: TodoItem) -> DeltaEntry {
+    let encoded = std.json.encode(t)
+    let entry = DeltaEntry { entity: "todo", id: t.id.clone(), hlc: t.hlc.clone(), deleted: t.deleted, payload: encoded }
+    let target_id = t.id.clone()
+    for i in 0..state.todos.len() {
+        if state.todos[i].id == target_id {
+            let _ = try std.Vec.replace(mut state.todos, i, move t)
+            return entry
+        }
+    }
+    state.todos.push(move t)
+    entry
+}
+
+pub fn dispatch_command(state_in: AppState, cmd_json: str) -> DispatchResponse {
+    let .Some(cmd_type) = json_str_field(cmd_json, "type") else {
+        return err_response(state_in, "missing command type")
+    }
+    let now_iso = json_str_field(cmd_json, "now_iso") ?? "1970-01-01T00:00:00Z"
+    let device_id = json_str_field(cmd_json, "device_id") ?? "local"
+    let today = today_from_iso(now_iso)
+
+    if cmd_type == "state.seed" {
+        let seeded = seed_state(now_iso, device_id)
+        let hlc = format_hlc(now_iso, seeded.clock, device_id)
+        return ok_response(seeded, empty_delta(hlc), today)
+    }
+
+    let .Some(payload) = json_payload_slice(cmd_json) else {
+        return err_response(state_in, "missing command payload")
+    }
+
+    let next_clock = state_in.clock + 1
+    let hlc = format_hlc(now_iso, next_clock, device_id)
+    let state = state_in.clone()
+    state.clock = next_clock
+    let entries: Vec<DeltaEntry> = []
+
+    if cmd_type == "folder.upsert" {
+        let .Ok(p) = try std.json.decode<FolderUpsertPayload>(payload) else {
+            return err_response(state, "invalid folder.upsert payload")
+        }
+        let item = Folder { id: p.id, name: p.name, icon: p.icon, sort_order: p.sort_order, updated_at: now_iso, hlc: hlc.clone(), deleted: false }
+        entries.push(upsert_folder_in(mut state, move item))
+    } else if cmd_type == "folder.delete" {
+        let .Ok(p) = try std.json.decode<IdPayload>(payload) else {
+            return err_response(state, "invalid folder.delete payload")
+        }
+        let found = false
+        for i in 0..state.folders.len() {
+            if state.folders[i].id == p.id {
+                let f = state.folders[i].clone()
+                f.deleted = true
+                f.updated_at = now_iso.clone()
+                f.hlc = hlc.clone()
+                entries.push(upsert_folder_in(mut state, move f))
+                found = true
+                break
+            }
+        }
+        if !found {
+            return err_response(state, "folder not found")
+        }
+    } else if cmd_type == "note.upsert" {
+        let .Ok(p) = try std.json.decode<NoteUpsertPayload>(payload) else {
+            return err_response(state, "invalid note.upsert payload")
+        }
+        let item = Note {
+            id: p.id
+            folder_id: p.folder_id
+            title: p.title
+            body_md: p.body_md
+            tags: p.tags
+            pinned: p.pinned
+            updated_at: now_iso
+            hlc: hlc.clone()
+            deleted: false
+        }
+        entries.push(upsert_note_in(mut state, move item))
+    } else if cmd_type == "note.toggle_pin" {
+        let .Ok(p) = try std.json.decode<IdPayload>(payload) else {
+            return err_response(state, "invalid note.toggle_pin payload")
+        }
+        let found = false
+        for i in 0..state.notes.len() {
+            if state.notes[i].id == p.id {
+                let n = state.notes[i].clone()
+                n.pinned = !n.pinned
+                n.updated_at = now_iso.clone()
+                n.hlc = hlc.clone()
+                entries.push(upsert_note_in(mut state, move n))
+                found = true
+                break
+            }
+        }
+        if !found {
+            return err_response(state, "note not found")
+        }
+    } else if cmd_type == "note.delete" {
+        let .Ok(p) = try std.json.decode<IdPayload>(payload) else {
+            return err_response(state, "invalid note.delete payload")
+        }
+        let found = false
+        for i in 0..state.notes.len() {
+            if state.notes[i].id == p.id {
+                let n = state.notes[i].clone()
+                n.deleted = true
+                n.updated_at = now_iso.clone()
+                n.hlc = hlc.clone()
+                entries.push(upsert_note_in(mut state, move n))
+                found = true
+                break
+            }
+        }
+        if !found {
+            return err_response(state, "note not found")
+        }
+    } else if cmd_type == "habit.upsert" {
+        let .Ok(p) = try std.json.decode<HabitUpsertPayload>(payload) else {
+            return err_response(state, "invalid habit.upsert payload")
+        }
+        let item = Habit {
+            id: p.id
+            name: p.name
+            icon: p.icon
+            color: p.color
+            cadence: p.cadence
+            target_per_period: p.target_per_period
+            archived: p.archived
+            updated_at: now_iso
+            hlc: hlc.clone()
+            deleted: false
+        }
+        entries.push(upsert_habit_in(mut state, move item))
+    } else if cmd_type == "habit.toggle_log" {
+        let .Ok(p) = try std.json.decode<ToggleHabitLogPayload>(payload) else {
+            return err_response(state, "invalid habit.toggle_log payload")
+        }
+        let log_id = "log-${p.habit_id}-${p.day_key}"
+        let existing_idx: Option<u64> = .None
+        for i in 0..state.habit_logs.len() {
+            if state.habit_logs[i].habit_id == p.habit_id && state.habit_logs[i].day_key == p.day_key {
+                existing_idx = .Some(i)
+                break
+            }
+        }
+        let new_log = if existing_idx is .Some(idx) {
+            let cur = state.habit_logs[idx].clone()
+            let now_done = cur.deleted || cur.count <= 0
+            cur.count = if now_done { 1 } else { 0 }
+            cur.deleted = !now_done
+            cur.updated_at = now_iso
+            cur.hlc = hlc.clone()
+            cur
+        } else {
+            HabitLog {
+                id: log_id
+                habit_id: p.habit_id
+                day_key: p.day_key
+                count: 1
+                updated_at: now_iso
+                hlc: hlc.clone()
+                deleted: false
+            }
+        }
+        entries.push(upsert_habit_log_in(mut state, move new_log))
+    } else if cmd_type == "habit.delete" {
+        let .Ok(p) = try std.json.decode<IdPayload>(payload) else {
+            return err_response(state, "invalid habit.delete payload")
+        }
+        let found = false
+        for i in 0..state.habits.len() {
+            if state.habits[i].id == p.id {
+                let h = state.habits[i].clone()
+                h.deleted = true
+                h.updated_at = now_iso.clone()
+                h.hlc = hlc.clone()
+                entries.push(upsert_habit_in(mut state, move h))
+                found = true
+                break
+            }
+        }
+        if !found {
+            return err_response(state, "habit not found")
+        }
+    } else if cmd_type == "todo_list.upsert" {
+        let .Ok(p) = try std.json.decode<TodoListUpsertPayload>(payload) else {
+            return err_response(state, "invalid todo_list.upsert payload")
+        }
+        let item = TodoList { id: p.id, name: p.name, icon: p.icon, color: p.color, sort_order: p.sort_order, updated_at: now_iso, hlc: hlc.clone(), deleted: false }
+        entries.push(upsert_todo_list_in(mut state, move item))
+    } else if cmd_type == "todo_list.delete" {
+        let .Ok(p) = try std.json.decode<IdPayload>(payload) else {
+            return err_response(state, "invalid todo_list.delete payload")
+        }
+        let found = false
+        for i in 0..state.todo_lists.len() {
+            if state.todo_lists[i].id == p.id {
+                let tl = state.todo_lists[i].clone()
+                tl.deleted = true
+                tl.updated_at = now_iso.clone()
+                tl.hlc = hlc.clone()
+                entries.push(upsert_todo_list_in(mut state, move tl))
+                found = true
+                break
+            }
+        }
+        if !found {
+            return err_response(state, "todo_list not found")
+        }
+    } else if cmd_type == "todo.upsert" {
+        let .Ok(p) = try std.json.decode<TodoUpsertPayload>(payload) else {
+            return err_response(state, "invalid todo.upsert payload")
+        }
+        let item = TodoItem {
+            id: p.id
+            list_id: p.list_id
+            text: p.text
+            done: p.done
+            priority: p.priority
+            due_day: p.due_day
+            sort_order: p.sort_order
+            updated_at: now_iso
+            hlc: hlc.clone()
+            deleted: false
+        }
+        entries.push(upsert_todo_in(mut state, move item))
+    } else if cmd_type == "todo.toggle_done" {
+        let .Ok(p) = try std.json.decode<IdPayload>(payload) else {
+            return err_response(state, "invalid todo.toggle_done payload")
+        }
+        let found = false
+        for i in 0..state.todos.len() {
+            if state.todos[i].id == p.id {
+                let t = state.todos[i].clone()
+                t.done = !t.done
+                t.updated_at = now_iso.clone()
+                t.hlc = hlc.clone()
+                entries.push(upsert_todo_in(mut state, move t))
+                found = true
+                break
+            }
+        }
+        if !found {
+            return err_response(state, "todo not found")
+        }
+    } else if cmd_type == "todo.delete" {
+        let .Ok(p) = try std.json.decode<IdPayload>(payload) else {
+            return err_response(state, "invalid todo.delete payload")
+        }
+        let found = false
+        for i in 0..state.todos.len() {
+            if state.todos[i].id == p.id {
+                let t = state.todos[i].clone()
+                t.deleted = true
+                t.updated_at = now_iso.clone()
+                t.hlc = hlc.clone()
+                entries.push(upsert_todo_in(mut state, move t))
+                found = true
+                break
+            }
+        }
+        if !found {
+            return err_response(state, "todo not found")
+        }
+    } else {
+        return err_response(state, "unknown command: $cmd_type")
+    }
+
+    ok_response(state, Delta { hlc, entries }, today)
+}

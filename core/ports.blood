@@ -1,0 +1,69 @@
+// Hexagonal architecture ports (typed Blood effects) and deterministic
+// in-memory test layers. Host shells (Apple Swift / Web Worker) satisfy these
+// ports using native SQLite/IndexedDB, URLSession/Fetch, and CryptoKit/WebCrypto.
+
+pub service Clock {
+    fn now_iso() -> str
+}
+
+pub service UUIDGenerator {
+    fn generate_id(prefix: str) -> str
+}
+
+pub service StoragePort {
+    fn load_snapshot() -> Option<str>
+    fn save_snapshot(snapshot_json: str)
+}
+
+pub service SyncTransportPort {
+    fn push_delta(delta_json: str) -> bool
+    fn pull_deltas(since_hlc: str) -> Vec<str>
+}
+
+// Deterministic fixed-time Clock layer for pure tests and verification.
+pub layer Clock.Fixed(iso: str): Clock {
+    fn now_iso() -> str {
+        iso.clone()
+    }
+}
+
+// Deterministic UUID layer for reproducible tests.
+pub layer UUIDGenerator.Fixed(value: str): UUIDGenerator {
+    fn generate_id(prefix: str) -> str {
+        "$prefix-$value"
+    }
+}
+
+// In-memory read-only snapshot StoragePort layer for pure tests.
+pub layer StoragePort.Static(snapshot: Option<str>): StoragePort {
+    fn load_snapshot() -> Option<str> {
+        snapshot.clone()
+    }
+
+    fn save_snapshot(_snapshot_json: str) {}
+}
+
+// No-op offline SyncTransportPort layer for pure tests.
+pub layer SyncTransportPort.Offline: SyncTransportPort {
+    fn push_delta(_delta_json: str) -> bool {
+        false
+    }
+
+    fn pull_deltas(_since_hlc: str) -> Vec<str> {
+        []
+    }
+}
+
+/// Example domain workflow wired strictly through typed effect ports.
+pub fn seed_from_ports() -> AppState needs { Clock, UUIDGenerator, StoragePort } {
+    if StoragePort.load_snapshot() is .Some(raw) {
+        if (try std.json.decode<AppState>(raw)) is .Ok(existing) {
+            return existing
+        }
+    }
+    let now = Clock.now_iso()
+    let device = UUIDGenerator.generate_id("dev")
+    let seeded = seed_state(now, device)
+    StoragePort.save_snapshot(std.json.encode(seeded))
+    seeded
+}

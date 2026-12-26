@@ -1,0 +1,249 @@
+// Unit and property tests for Bloodnote core.
+
+priv fn mk_habit(id: str, cadence: str) -> Habit {
+    Habit {
+        id: id.clone()
+        name: "Test"
+        icon: "star"
+        color: "#000000"
+        cadence: cadence.clone()
+        target_per_period: 1
+        archived: false
+        updated_at: "2026-12-26T00:00:00Z"
+        hlc: "2026-12-26T00:00:00Z#0001#a"
+        deleted: false
+    }
+}
+
+priv fn mk_log(id: str, habit_id: str, day_key: str, count: i64, deleted: bool) -> HabitLog {
+    HabitLog {
+        id: id.clone()
+        habit_id: habit_id.clone()
+        day_key: day_key.clone()
+        count
+        updated_at: "2026-12-26T00:00:00Z"
+        hlc: "2026-12-26T00:00:00Z#0001#a"
+        deleted
+    }
+}
+
+test "calendar parse and leap year" {
+    assert parse_day_key("1970-01-01") is .Some(0)
+    assert day_of_week(0) == 4
+    assert is_weekday(0)
+    let .Some(d_leap) = parse_day_key("2024-02-29") else { assert false; return }
+    let .Some(d_mar) = parse_day_key("2024-03-01") else { assert false; return }
+    assert d_mar - d_leap == 1
+    assert parse_day_key("2025-02-29") is .None
+    assert parse_day_key("invalid") is .None
+}
+
+test "daily streak consecutive days and gap" {
+    let h = mk_habit("h1", "daily")
+    let logs: Vec<HabitLog> = [
+        mk_log("l1", "h1", "2026-12-20", 1, false)
+        mk_log("l2", "h1", "2026-12-21", 1, false)
+        mk_log("l3", "h1", "2026-12-22", 1, false)
+        // gap on 2026-12-23
+        mk_log("l4", "h1", "2026-12-24", 1, false)
+        mk_log("l5", "h1", "2026-12-25", 1, false)
+        mk_log("l6", "h1", "2026-12-26", 1, false)
+    ]
+    let stats = compute_habit_stats(h, logs.view_of(), "2026-12-26")
+    assert stats.current_streak == 3
+    assert stats.best_streak == 3
+    assert stats.completed_today
+    assert stats.total_completions == 6
+    assert stats.completion_rate_30d > 0.19 && stats.completion_rate_30d < 0.21
+}
+
+test "daily streak stays alive if yesterday done and today pending" {
+    let h = mk_habit("h1", "daily")
+    let logs: Vec<HabitLog> = [
+        mk_log("l1", "h1", "2026-12-24", 1, false)
+        mk_log("l2", "h1", "2026-12-25", 1, false)
+        mk_log("l3", "h1", "2026-12-26", 0, true)
+    ]
+    let stats = compute_habit_stats(h, logs.view_of(), "2026-12-26")
+    assert stats.current_streak == 2
+    assert stats.best_streak == 2
+    assert !stats.completed_today
+    assert stats.total_completions == 2
+}
+
+test "weekday streak bridges weekend" {
+    let h = mk_habit("h-wk", "weekdays")
+    // 2026-12-25 is Friday, 2026-12-26 Sat, 2026-12-27 Sun, 2026-12-28 Mon
+    let logs: Vec<HabitLog> = [
+        mk_log("l1", "h-wk", "2026-12-24", 1, false)
+        mk_log("l2", "h-wk", "2026-12-25", 1, false)
+        mk_log("l3", "h-wk", "2026-12-28", 1, false)
+    ]
+    let stats = compute_habit_stats(h, logs.view_of(), "2026-12-28")
+    assert stats.current_streak == 3
+    assert stats.best_streak == 3
+    assert stats.completed_today
+}
+
+test "leap year boundary streak" {
+    let h = mk_habit("h-leap", "daily")
+    let logs: Vec<HabitLog> = [
+        mk_log("l1", "h-leap", "2024-02-28", 1, false)
+        mk_log("l2", "h-leap", "2024-02-29", 1, false)
+        mk_log("l3", "h-leap", "2024-03-01", 1, false)
+    ]
+    let stats = compute_habit_stats(h, logs.view_of(), "2024-03-01")
+    assert stats.current_streak == 3
+    assert stats.best_streak == 3
+}
+
+test "crdt merge commutativity idempotence associativity" {
+    let a = empty_state()
+    a.notes.push(Note {
+        id: "n1"
+        folder_id: .None
+        title: "Old Title"
+        body_md: "v1"
+        tags: ["a"]
+        pinned: false
+        updated_at: "2026-12-26T01:00:00Z"
+        hlc: "2026-12-26T01:00:00Z#0001#dev-a"
+        deleted: false
+    })
+    let b = empty_state()
+    b.notes.push(Note {
+        id: "n1"
+        folder_id: .None
+        title: "New Title"
+        body_md: "v2"
+        tags: ["b"]
+        pinned: true
+        updated_at: "2026-12-26T02:00:00Z"
+        hlc: "2026-12-26T02:00:00Z#0001#dev-b"
+        deleted: false
+    })
+    let c = empty_state()
+    c.notes.push(Note {
+        id: "n2"
+        folder_id: .None
+        title: "Second"
+        body_md: "hello"
+        tags: []
+        pinned: false
+        updated_at: "2026-12-26T03:00:00Z"
+        hlc: "2026-12-26T03:00:00Z#0001#dev-c"
+        deleted: false
+    })
+
+    let ab = merge_state(a, b)
+    let ba = merge_state(b, a)
+    assert std.json.encode(ab) == std.json.encode(ba)
+    assert ab.notes[0].title == "New Title"
+
+    let aa = merge_state(a, a)
+    assert std.json.encode(aa) == std.json.encode(a)
+
+    let ab_c = merge_state(ab, c)
+    let bc = merge_state(b, c)
+    let a_bc = merge_state(a, bc)
+    assert std.json.encode(ab_c) == std.json.encode(a_bc)
+}
+
+test "crdt tombstone wins on equal hlc and newer hlc revives" {
+    let live = empty_state()
+    live.todos.push(TodoItem {
+        id: "t1"
+        list_id: "l1"
+        text: "Buy milk"
+        done: false
+        priority: "low"
+        due_day: .None
+        sort_order: 0
+        updated_at: "2026-12-26T01:00:00Z"
+        hlc: "2026-12-26T01:00:00Z#0001#dev-a"
+        deleted: false
+    })
+    let dead = empty_state()
+    dead.todos.push(TodoItem {
+        id: "t1"
+        list_id: "l1"
+        text: "Buy milk"
+        done: false
+        priority: "low"
+        due_day: .None
+        sort_order: 0
+        updated_at: "2026-12-26T01:00:00Z"
+        hlc: "2026-12-26T01:00:00Z#0001#dev-a"
+        deleted: true
+    })
+    let revived = empty_state()
+    revived.todos.push(TodoItem {
+        id: "t1"
+        list_id: "l1"
+        text: "Buy oat milk"
+        done: false
+        priority: "high"
+        due_day: .None
+        sort_order: 0
+        updated_at: "2026-12-26T02:00:00Z"
+        hlc: "2026-12-26T02:00:00Z#0002#dev-b"
+        deleted: false
+    })
+
+    let m1 = merge_state(live, dead)
+    assert m1.todos[0].deleted
+    let m2 = merge_state(dead, live)
+    assert m2.todos[0].deleted
+    let m3 = merge_state(m1, revived)
+    assert !m3.todos[0].deleted
+    assert m3.todos[0].text == "Buy oat milk"
+}
+
+test "markdown checklist helpers" {
+    let md = "# Plan\n- [x] Step 1\n- [ ] Step 2\n- [ ] Step 3"
+    let prog = count_checklist_items(md)
+    assert prog.done == 1
+    assert prog.total == 3
+    let toggled = toggle_checklist_line(md, 2)
+    let prog2 = count_checklist_items(toggled)
+    assert prog2.done == 2
+    assert prog2.total == 3
+    assert normalize_tag("  #BloodNote ") == "bloodnote"
+}
+
+test "command dispatch and search" {
+    let r0 = dispatch_command(empty_state(), r#"{"type":"state.seed","now_iso":"2026-12-26T06:00:00Z","device_id":"test-01"}"#)
+    assert r0.ok
+    assert r0.state.notes.len() == 2
+    assert r0.state.habits.len() == 3
+
+    let cmd = r#"{"type":"note.upsert","now_iso":"2026-12-26T06:05:00Z","device_id":"test-01","payload":{"id":"n-custom","folder_id":"fld-work","title":"Rust vs Blood","body_md":"Typed effects rock","tags":["lang","effects"],"pinned":true}}"#
+    let r1 = dispatch_command(r0.state, cmd)
+    assert r1.ok
+    assert r1.state.notes.len() == 3
+    assert r1.delta.entries.len() == 1
+
+    let merged = merge_delta(r0.state, r1.delta)
+    assert merged.notes.len() == 3
+
+    let hit_res = search_state(r1.state, "EFFECTS")
+    assert hit_res.hits.len() == 1
+    assert hit_res.hits[0].id == "n-custom"
+
+    let r2 = dispatch_command(r1.state, r#"{"type":"note.delete","now_iso":"2026-12-26T06:06:00Z","device_id":"test-01","payload":{"id":"n-custom"}}"#)
+    assert r2.ok
+    let hit_after = search_state(r2.state, "EFFECTS")
+    assert hit_after.hits.len() == 0
+}
+
+test "hexagonal effect ports with deterministic layers" {
+    provide {
+        Clock.Fixed("2026-12-26T09:00:00Z")
+        UUIDGenerator.Fixed("unit")
+        StoragePort.Static(.None)
+    } {
+        let s = seed_from_ports()
+        assert s.notes.len() == 2
+        assert s.notes[0].hlc == "2026-12-26T09:00:00Z#0001#dev-unit"
+    }
+}

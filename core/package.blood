@@ -1,0 +1,14 @@
+Package {
+    name: "companion_core"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "companion_version"
+            "companion_dispatch"
+            "companion_merge"
+            "companion_search"
+            "companion_habit_stats"
+        ]
+    }
+}
