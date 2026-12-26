@@ -166,10 +166,32 @@ pub fn merge_state(local: AppState, remote: AppState) -> AppState {
     merged
 }
 
+priv fn parse_hlc_counter(hlc: str) -> u64 {
+    let .Ok(first_hash) = try hlc.find("#") else { return 0 }
+    let after = first_hash + 1
+    let val: u64 = 0
+    for i in after..hlc.len() {
+        let b = hlc.byte(i)
+        if b == 35 {
+            return val
+        }
+        if b < 48 || b > 57 {
+            return 0
+        }
+        val = val * 10 + (b - 48).to_u64()
+    }
+    val
+}
+
 /// Applies a remote Delta envelope onto local AppState deterministically.
 pub fn merge_delta(local: AppState, delta: Delta) -> AppState {
     let state = local.clone()
+    let max_clock = parse_hlc_counter(delta.hlc)
     for entry in delta.entries {
+        let ec = parse_hlc_counter(entry.hlc)
+        if ec > max_clock {
+            max_clock = ec
+        }
         if entry.entity == "folder" {
             if (try std.json.decode<Folder>(entry.payload)) is .Ok(f) {
                 merge_folder_into(mut state.folders, move f)
@@ -195,6 +217,9 @@ pub fn merge_delta(local: AppState, delta: Delta) -> AppState {
                 merge_todo_into(mut state.todos, move t)
             }
         }
+    }
+    if max_clock > state.clock {
+        state.clock = max_clock
     }
     sort_state_by_id(mut state)
     state

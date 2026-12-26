@@ -247,3 +247,168 @@ test "hexagonal effect ports with deterministic layers" {
         assert s.notes[0].hlc == "2026-12-26T09:00:00Z#0001#dev-unit"
     }
 }
+
+test "streak edge cases empty year boundary and weekly target" {
+    let empty_logs: Vec<HabitLog> = []
+    let h_daily = mk_habit("h-empty", "daily")
+    let s0 = compute_habit_stats(h_daily, empty_logs.view_of(), "2026-12-26")
+    assert s0.current_streak == 0
+    assert s0.best_streak == 0
+    assert !s0.completed_today
+    assert s0.total_completions == 0
+    assert s0.completion_rate_30d == 0.0
+
+    let one_log: Vec<HabitLog> = [mk_log("one", "h-empty", "2026-12-26", 1, false)]
+    let s_one = compute_habit_stats(h_daily, one_log.view_of(), "2026-12-26")
+    assert s_one.current_streak == 1
+    assert s_one.best_streak == 1
+
+    let yr_logs: Vec<HabitLog> = [
+        mk_log("l1", "h-yr", "2025-12-30", 1, false)
+        mk_log("l2", "h-yr", "2025-12-31", 1, false)
+        mk_log("l3", "h-yr", "2026-01-01", 1, false)
+        mk_log("l4", "h-yr", "2026-01-02", 1, false)
+    ]
+    let h_yr = mk_habit("h-yr", "daily")
+    let s1 = compute_habit_stats(h_yr, yr_logs.view_of(), "2026-01-02")
+    assert s1.current_streak == 4
+    assert s1.best_streak == 4
+
+    let h_wk = Habit {
+        id: "h-wk2"
+        name: "Gym"
+        icon: "bolt"
+        color: "#10B981"
+        cadence: "weekly"
+        target_per_period: 2
+        archived: false
+        updated_at: "2026-12-26T00:00:00Z"
+        hlc: "2026-12-26T00:00:00Z#0001#a"
+        deleted: false
+    }
+    // Week 1 (2026-12-08 & 2026-12-10): 2 hits -> qualifies
+    // Week 2 (2026-12-15): only 1 hit -> does NOT qualify (breaks streak)
+    // Week 3 (2026-12-22 & 2026-12-24): 2 hits -> qualifies
+    let wk_logs: Vec<HabitLog> = [
+        mk_log("w1", "h-wk2", "2026-12-08", 1, false)
+        mk_log("w2", "h-wk2", "2026-12-10", 1, false)
+        mk_log("w3", "h-wk2", "2026-12-15", 1, false)
+        mk_log("w4", "h-wk2", "2026-12-22", 1, false)
+        mk_log("w5", "h-wk2", "2026-12-24", 1, false)
+    ]
+    let s2 = compute_habit_stats(h_wk, wk_logs.view_of(), "2026-12-26")
+    assert s2.current_streak == 1
+    assert s2.best_streak == 1
+}
+
+test "crdt merge all six entities commutativity and clock advance" {
+    let a = seed_state("2026-12-26T01:00:00Z", "dev-a")
+    let b = a.clone()
+    let r_f = dispatch_command(b, r#"{"type":"folder.upsert","now_iso":"2026-12-26T02:00:00Z","device_id":"dev-b","payload":{"id":"fld-new","name":"Archive","icon":"archive","sort_order":9}}"#)
+    let r_h = dispatch_command(r_f.state, r##"{"type":"habit.upsert","now_iso":"2026-12-26T02:01:00Z","device_id":"dev-b","payload":{"id":"hab-read","name":"Read","icon":"book","color":"#6366F1","cadence":"daily","target_per_period":1,"archived":false}}"##)
+    let r_l = dispatch_command(r_h.state, r#"{"type":"habit.toggle_log","now_iso":"2026-12-26T02:02:00Z","device_id":"dev-b","payload":{"habit_id":"hab-read","day_key":"2026-12-26"}}"#)
+    let r_tl = dispatch_command(r_l.state, r##"{"type":"todo_list.upsert","now_iso":"2026-12-26T02:03:00Z","device_id":"dev-b","payload":{"id":"list-read","name":"Reading","icon":"book","color":"#F59E0B","sort_order":2}}"##)
+    let r_t = dispatch_command(r_tl.state, r#"{"type":"todo.upsert","now_iso":"2026-12-26T02:04:00Z","device_id":"dev-b","payload":{"id":"todo-read","list_id":"list-read","text":"Read docs","done":false,"priority":"high","due_day":null,"sort_order":0}}"#)
+    assert r_t.ok
+
+    let ab = merge_state(a, r_t.state)
+    let ba = merge_state(r_t.state, a)
+    assert std.json.encode(ab) == std.json.encode(ba)
+    assert ab.folders.len() == 4
+    assert ab.habits.len() == 4
+    assert ab.habit_logs.len() == 2
+    assert ab.todo_lists.len() == 3
+    assert ab.todos.len() == 4
+
+    // merge_delta advances local clock to remote delta's counter
+    let d_merged = merge_delta(a, r_t.delta)
+    assert d_merged.clock >= r_t.state.clock
+}
+
+test "command dispatch folder delete habit toggle lifecycle and null folder note" {
+    let r0 = dispatch_command(empty_state(), r#"{"type":"state.seed","now_iso":"2026-12-26T06:00:00Z","device_id":"dev-a"}"#)
+    assert r0.ok
+
+    let r_null = dispatch_command(r0.state, r#"{"type":"note.upsert","now_iso":"2026-12-26T06:01:00Z","device_id":"dev-a","payload":{"id":"n-root","folder_id":null,"title":"Root Note","body_md":"No folder","tags":[],"pinned":false}}"#)
+    assert r_null.ok
+
+    let r_fd = dispatch_command(r_null.state, r#"{"type":"folder.delete","now_iso":"2026-12-26T06:02:00Z","device_id":"dev-a","payload":{"id":"fld-personal"}}"#)
+    assert r_fd.ok
+    let personal_deleted = false
+    for f in r_fd.state.folders {
+        if f.id == "fld-personal" && f.deleted {
+            personal_deleted = true
+        }
+    }
+    assert personal_deleted
+
+    // Toggle habit log ON -> OFF (tombstone) -> ON (revived)
+    let h1 = dispatch_command(r_fd.state, r#"{"type":"habit.toggle_log","now_iso":"2026-12-26T06:03:00Z","device_id":"dev-a","payload":{"habit_id":"hab-walk","day_key":"2026-12-26"}}"#)
+    assert h1.ok
+    let h2 = dispatch_command(h1.state, r#"{"type":"habit.toggle_log","now_iso":"2026-12-26T06:04:00Z","device_id":"dev-a","payload":{"habit_id":"hab-walk","day_key":"2026-12-26"}}"#)
+    assert h2.ok
+    let walk_off = false
+    for l in h2.state.habit_logs {
+        if l.habit_id == "hab-walk" && l.day_key == "2026-12-26" && l.deleted {
+            walk_off = true
+        }
+    }
+    assert walk_off
+    let h3 = dispatch_command(h2.state, r#"{"type":"habit.toggle_log","now_iso":"2026-12-26T06:05:00Z","device_id":"dev-a","payload":{"habit_id":"hab-walk","day_key":"2026-12-26"}}"#)
+    assert h3.ok
+    let walk_on = false
+    for l in h3.state.habit_logs {
+        if l.habit_id == "hab-walk" && l.day_key == "2026-12-26" && !l.deleted && l.count == 1 {
+            walk_on = true
+        }
+    }
+    assert walk_on
+
+    // Toggle todo done
+    let t1 = dispatch_command(h3.state, r#"{"type":"todo.toggle_done","now_iso":"2026-12-26T06:06:00Z","device_id":"dev-a","payload":{"id":"todo-2"}}"#)
+    assert t1.ok
+    let todo2_done = false
+    for t in t1.state.todos {
+        if t.id == "todo-2" && t.done {
+            todo2_done = true
+        }
+    }
+    assert todo2_done
+}
+
+test "c_abi exports roundtrip and error codes" {
+    assert companion_version() == 1
+
+    let out_small: Vec<u8> = Vec.filled<u8>(8, 0)
+    let seed_cmd = std.bytes.of_str(r#"{"type":"state.seed","now_iso":"2026-12-26T06:00:00Z","device_id":"abi"}"#)
+    let empty_in: Vec<u8> = []
+    assert companion_dispatch(empty_in.view_of(), seed_cmd.view_of(), mut out_small.items.slice_mut(0, 8)) == -2
+
+    let out_buf: Vec<u8> = Vec.filled<u8>(16384, 0)
+    let bad_json = std.bytes.of_str("{not-json")
+    assert companion_dispatch(bad_json.view_of(), seed_cmd.view_of(), mut out_buf.items.slice_mut(0, 16384)) == -1
+    assert companion_search(bad_json.view_of(), empty_in.view_of(), mut out_buf.items.slice_mut(0, 16384)) == -1
+    assert companion_merge(bad_json.view_of(), bad_json.view_of(), mut out_buf.items.slice_mut(0, 16384)) == -1
+    assert companion_habit_stats(bad_json.view_of(), empty_in.view_of(), mut out_buf.items.slice_mut(0, 16384)) == -1
+
+    let bad_cmd = std.bytes.of_str(r#"{"type":"does.not.exist","now_iso":"2026-12-26T06:00:00Z","device_id":"abi","payload":{}}"#)
+    assert companion_dispatch(empty_in.view_of(), bad_cmd.view_of(), mut out_buf.items.slice_mut(0, 16384)) == -3
+
+    let n = companion_dispatch(empty_in.view_of(), seed_cmd.view_of(), mut out_buf.items.slice_mut(0, 16384))
+    assert n > 0
+
+    let state_json = std.json.encode(seed_state("2026-12-26T06:00:00Z", "abi"))
+    let state_bytes = std.bytes.of_str(state_json)
+    let q_bytes = std.bytes.of_str("bloodnote")
+    let ns = companion_search(state_bytes.view_of(), q_bytes.view_of(), mut out_buf.items.slice_mut(0, 16384))
+    assert ns > 0
+
+    let day_bytes = std.bytes.of_str("2026-12-26")
+    let nh = companion_habit_stats(state_bytes.view_of(), day_bytes.view_of(), mut out_buf.items.slice_mut(0, 16384))
+    assert nh > 0
+    assert out_buf[0] == 91 // '[' JSON array matching Apple/Web
+
+    let nm = companion_merge(state_bytes.view_of(), state_bytes.view_of(), mut out_buf.items.slice_mut(0, 16384))
+    assert nm > 0
+    assert out_buf[0] == 123 // '{' DispatchResponse envelope matching CONTRACT.md
+}

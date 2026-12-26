@@ -6,6 +6,8 @@ struct SidebarView: View {
     @Binding var showSyncSheet: Bool
     @State private var showNewFolderAlert = false
     @State private var newFolderName = ""
+    @State private var renamingFolder: Folder?
+    @State private var renameFolderName = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -28,6 +30,16 @@ struct SidebarView: View {
                             count: store.noteCount(inFolder: folder.id),
                             tag: .folder(folder.id)
                         )
+                        .contextMenu {
+                            Button("Rename Folder") {
+                                renamingFolder = folder
+                                renameFolderName = folder.name
+                            }
+                            Divider()
+                            Button("Delete Folder", role: .destructive) {
+                                Task { await store.deleteFolder(id: folder.id) }
+                            }
+                        }
                     }
                 } header: {
                     HStack {
@@ -119,6 +131,23 @@ struct SidebarView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Enter a name for the new folder.")
+        }
+        .alert("Rename Folder", isPresented: Binding(
+            get: { renamingFolder != nil },
+            set: { if !$0 { renamingFolder = nil } }
+        )) {
+            TextField("Folder name", text: $renameFolderName)
+            Button("Rename") {
+                if let folder = renamingFolder {
+                    let name = renameFolderName
+                    Task { await store.renameFolder(id: folder.id, name: name) }
+                }
+                renamingFolder = nil
+            }
+            .disabled(renameFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) { renamingFolder = nil }
+        } message: {
+            Text("Enter a new name for this folder.")
         }
     }
 

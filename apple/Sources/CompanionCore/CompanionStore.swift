@@ -139,17 +139,19 @@ public final class CompanionStore {
         updateStatsIndex(response.habitStats)
         lastError = response.error
 
+        var outboxRowId: Int64?
         if let storage {
             try await storage.saveSnapshot(state)
             if let delta = response.delta {
-                _ = try await storage.appendOutbox(delta: delta)
+                outboxRowId = try await storage.appendOutbox(delta: delta)
                 pendingOutboxCount = try await storage.pendingOutbox().count
             }
         }
 
         if let syncPort, let delta = response.delta {
+            let capturedRowId = outboxRowId
             Task { [weak self] in
-                await self?.tryPushDelta(delta, using: syncPort)
+                await self?.tryPushDelta(delta, outboxRowId: capturedRowId, using: syncPort)
             }
         }
 
@@ -207,8 +209,26 @@ public final class CompanionStore {
         }
     }
 
+    public func disconnectSync() {
+        syncPort = nil
+        syncState = .localOnly
+        lastError = nil
+    }
+
+    public func clearError() {
+        lastError = nil
+    }
+
     public func setSyncConnectionState(_ newState: SyncConnectionState) {
         syncState = newState
+    }
+
+    public func syncSelectionToView() {
+        let visible = filteredNotes
+        if let current = selectedNoteId, visible.contains(where: { $0.id == current }) {
+            return
+        }
+        selectedNoteId = visible.first?.id
     }
 
     // MARK: - Filtered Views
@@ -274,12 +294,25 @@ public final class CompanionStore {
             targetFolder = state.activeFolders.first?.id
         }
 
+        let initialPinned: Bool
+        let initialTags: [String]
+        if case .pinned = selectedView {
+            initialPinned = true
+            initialTags = []
+        } else if case .tag(let tag) = selectedView {
+            initialPinned = false
+            initialTags = [tag]
+        } else {
+            initialPinned = false
+            initialTags = []
+        }
+
         let note = Note(
             folderId: targetFolder,
             title: "Untitled Note",
             bodyMd: "- [ ] ",
-            tags: [],
-            pinned: false
+            tags: initialTags,
+            pinned: initialPinned
         )
         do {
             try await dispatch(type: .noteUpsert, value: note)
@@ -330,6 +363,35 @@ public final class CompanionStore {
         }
     }
 
+    public func renameFolder(id: String, name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var folder = state.activeFolders.first(where: { $0.id == id }) else { return }
+        folder.name = trimmed
+        do {
+            try await dispatch(type: .folderUpsert, value: folder)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func deleteFolder(id: String) async {
+        do {
+            // Unassign notes in this folder so they don't reference a tombstoned folder.
+            for var note in state.activeNotes where note.folderId == id {
+                note.folderId = nil
+                try await dispatch(type: .noteUpsert, value: note)
+            }
+            try await dispatch(type: .folderDelete, value: IDPayload(id: id))
+            if selectedView == .folder(id) {
+                selectedView = .allNotes
+                syncSelectionToView()
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
     public func createHabit(name: String, icon: String, color: String, cadence: HabitCadence) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -364,6 +426,37 @@ public final class CompanionStore {
         do {
             try await dispatch(type: .todoListUpsert, value: list)
             selectedTodoListId = list.id
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func renameTodoList(id: String, name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var list = state.activeTodoLists.first(where: { $0.id == id }) else { return }
+        list.name = trimmed
+        do {
+            try await dispatch(type: .todoListUpsert, value: list)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func deleteTodoList(id: String) async {
+        do {
+            try await dispatch(type: .todoListDelete, value: IDPayload(id: id))
+            if selectedTodoListId == id {
+                selectedTodoListId = state.activeTodoLists.first?.id
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func updateTodo(_ item: TodoItem) async {
+        do {
+            try await dispatch(type: .todoUpsert, value: item)
         } catch {
             lastError = error.localizedDescription
         }
@@ -412,10 +505,14 @@ public final class CompanionStore {
         habitStatsById = map
     }
 
-    private func tryPushDelta(_ delta: DeltaEnvelope, using port: any SyncPort) async {
+    private func tryPushDelta(_ delta: DeltaEnvelope, outboxRowId: Int64?, using port: any SyncPort) async {
         do {
             syncState = .syncing
             _ = try await port.push(delta: delta, deviceId: deviceId)
+            if let storage, let outboxRowId {
+                try? await storage.markOutboxSynced(rowIds: [outboxRowId])
+                pendingOutboxCount = (try? await storage.pendingOutbox().count) ?? pendingOutboxCount
+            }
             syncState = .connected
         } catch {
             syncState = .error("queued")

@@ -35,11 +35,22 @@ function renderInline(text: string): React.ReactNode[] {
     } else if (token.startsWith('[')) {
       const m = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
       if (m) {
-        parts.push(
-          <a key={key++} href={m[2]} target="_blank" rel="noreferrer">
-            {m[1]}
-          </a>
-        );
+        const rawUrl = m[2].trim();
+        const isSafe =
+          rawUrl.startsWith('https://') ||
+          rawUrl.startsWith('http://') ||
+          rawUrl.startsWith('mailto:') ||
+          rawUrl.startsWith('/') ||
+          rawUrl.startsWith('#');
+        if (isSafe) {
+          parts.push(
+            <a key={key++} href={rawUrl} target="_blank" rel="noopener noreferrer">
+              {m[1]}
+            </a>
+          );
+        } else {
+          parts.push(m[1]);
+        }
       } else {
         parts.push(token);
       }
@@ -66,6 +77,22 @@ function MarkdownPreview({
   while (i < lines.length) {
     const line = lines[i];
     const lineIdx = i;
+
+    if (line.trim().startsWith('```')) {
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      i++; // consume closing fence
+      elements.push(
+        <pre key={`code-${lineIdx}`} className="md-code-block">
+          <code>{codeLines.join('\n')}</code>
+        </pre>
+      );
+      continue;
+    }
 
     const checkMatch = line.match(/^(\s*)- \[( |x|X)\]\s*(.*)$/);
     if (checkMatch) {

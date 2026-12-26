@@ -65,8 +65,14 @@ pub fn companion_merge(local_state: [u8], remote_delta: [u8], mut out: [u8]) -> 
     }
     match merge_json(local, remote_str) {
         .Ok(merged) => {
-            let json = std.json.encode(merged)
-            write_bytes(json, mut out)
+            let resp = DispatchResponse {
+                ok: true
+                state: merged
+                delta: empty_delta("")
+                habit_stats: []
+                error: .None
+            }
+            write_bytes(std.json.encode(resp), mut out)
         }
         .Err(_) => -1
     }
@@ -99,10 +105,5 @@ pub fn companion_habit_stats(state_in: [u8], today_key: [u8], mut out: [u8]) -> 
         return -1
     }
     let stats = compute_all_habit_stats(state, today_str)
-    let resp = HabitStatsResponse {
-        ok: true
-        today_key: today_str
-        habit_stats: stats
-    }
-    write_bytes(std.json.encode(resp), mut out)
+    write_bytes(std.json.encode(stats), mut out)
 }

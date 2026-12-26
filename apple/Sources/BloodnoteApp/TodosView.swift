@@ -5,6 +5,8 @@ struct TodoListsColumn: View {
     @Bindable var store: CompanionStore
     @State private var showNewListAlert = false
     @State private var newListName = ""
+    @State private var renamingList: TodoList?
+    @State private var renameListName = ""
 
     var body: some View {
         List(selection: $store.selectedTodoListId) {
@@ -23,6 +25,16 @@ struct TodoListsColumn: View {
                     }
                 }
                 .tag(list.id)
+                .contextMenu {
+                    Button("Rename List") {
+                        renamingList = list
+                        renameListName = list.name
+                    }
+                    Divider()
+                    Button("Delete List", role: .destructive) {
+                        Task { await store.deleteTodoList(id: list.id) }
+                    }
+                }
             }
         }
         .navigationTitle("Lists")
@@ -36,15 +48,53 @@ struct TodoListsColumn: View {
                 }
             }
         }
+        .overlay {
+            if store.state.activeTodoLists.isEmpty {
+                ContentUnavailableView {
+                    Label("No Lists", systemImage: "checklist")
+                } description: {
+                    Text("Create a list to organize your tasks.")
+                } actions: {
+                    Button("New List") {
+                        newListName = ""
+                        showNewListAlert = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
         .alert("New List", isPresented: $showNewListAlert) {
             TextField("List name", text: $newListName)
             Button("Create") {
                 let name = newListName
                 Task { await store.createTodoList(name: name) }
             }
+            .disabled(newListName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) {}
         }
+        .alert("Rename List", isPresented: Binding(
+            get: { renamingList != nil },
+            set: { if !$0 { renamingList = nil } }
+        )) {
+            TextField("List name", text: $renameListName)
+            Button("Rename") {
+                if let list = renamingList {
+                    let name = renameListName
+                    Task { await store.renameTodoList(id: list.id, name: name) }
+                }
+                renamingList = nil
+            }
+            .disabled(renameListName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) { renamingList = nil }
+        }
     }
+}
+
+private enum TodoFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case active = "Active"
+    case done = "Done"
+    var id: String { rawValue }
 }
 
 struct TodosView: View {
@@ -52,14 +102,26 @@ struct TodosView: View {
     @State private var newTodoText = ""
     @State private var newPriority: TodoPriority = .none
     @State private var includeDueToday = false
+    @State private var filter: TodoFilter = .all
+    @State private var editingTodo: TodoItem?
 
     private var activeList: TodoList? {
         guard let id = store.selectedTodoListId else { return store.state.activeTodoLists.first }
         return store.state.activeTodoLists.first(where: { $0.id == id }) ?? store.state.activeTodoLists.first
     }
 
+    private func filteredTodos(in listId: String) -> [TodoItem] {
+        let items = store.todos(inList: listId)
+        switch filter {
+        case .all: return items
+        case .active: return items.filter { !$0.done }
+        case .done: return items.filter(\.done)
+        }
+    }
+
     var body: some View {
         if let list = activeList {
+            let displayed = filteredTodos(in: list.id)
             VStack(spacing: 0) {
                 // Quick-add bar
                 HStack(spacing: 10) {
@@ -87,10 +149,28 @@ struct TodosView: View {
                 }
                 .padding(16)
 
+                HStack {
+                    Picker("Filter", selection: $filter) {
+                        ForEach(TodoFilter.allCases) { f in
+                            Text(f.rawValue).tag(f)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 220)
+                    Spacer()
+                    let remaining = store.incompleteTodoCount(inList: list.id)
+                    Text("\(remaining) remaining")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+
                 Divider()
 
                 List {
-                    ForEach(store.todos(inList: list.id)) { item in
+                    ForEach(displayed) { item in
                         HStack(spacing: 12) {
                             Button {
                                 Task { await store.toggleTodo(id: item.id) }
@@ -127,7 +207,13 @@ struct TodosView: View {
                             Spacer()
                         }
                         .padding(.vertical, 4)
+                        .contentShape(Rectangle())
                         .contextMenu {
+                            Button("Edit…") { editingTodo = item }
+                            Button(item.done ? "Mark Active" : "Mark Done") {
+                                Task { await store.toggleTodo(id: item.id) }
+                            }
+                            Divider()
                             Button("Delete", role: .destructive) {
                                 Task { await store.deleteTodo(id: item.id) }
                             }
@@ -135,8 +221,23 @@ struct TodosView: View {
                     }
                 }
                 .listStyle(.inset)
+                .overlay {
+                    if displayed.isEmpty {
+                        ContentUnavailableView {
+                            Label(filter == .done ? "No Completed Tasks" : "All Clear", systemImage: "checkmark.circle")
+                        } description: {
+                            Text(filter == .done ? "Completed tasks will appear here." : "Add a task above to get started.")
+                        }
+                    }
+                }
             }
             .navigationTitle(list.name)
+            .searchable(text: $store.searchQuery, prompt: "Search tasks")
+            .sheet(item: $editingTodo) { item in
+                EditTodoSheet(item: item) { updated in
+                    Task { await store.updateTodo(updated) }
+                }
+            }
         } else {
             ContentUnavailableView("No Todo List", systemImage: "checklist", description: Text("Create a list to start tracking tasks."))
         }
@@ -150,5 +251,60 @@ struct TodosView: View {
         Task {
             await store.addTodo(listId: listId, text: text, priority: priority, dueDay: due)
         }
+    }
+}
+
+private struct EditTodoSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+    @State private var priority: TodoPriority
+    @State private var hasDueDate: Bool
+    @State private var dueDay: String
+    let original: TodoItem
+    let onSave: (TodoItem) -> Void
+
+    init(item: TodoItem, onSave: @escaping (TodoItem) -> Void) {
+        self.original = item
+        self.onSave = onSave
+        _text = State(initialValue: item.text)
+        _priority = State(initialValue: item.priority)
+        _hasDueDate = State(initialValue: item.dueDay != nil)
+        _dueDay = State(initialValue: item.dueDay ?? DateKeys.todayUTC())
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Task", text: $text)
+                Picker("Priority", selection: $priority) {
+                    ForEach(TodoPriority.allCases) { p in
+                        Text(p.label).tag(p)
+                    }
+                }
+                Toggle("Due Date", isOn: $hasDueDate)
+                if hasDueDate {
+                    TextField("YYYY-MM-DD", text: $dueDay)
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Edit Task")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        var updated = original
+                        updated.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        updated.priority = priority
+                        updated.dueDay = hasDueDate ? dueDay.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+                        onSave(updated)
+                        dismiss()
+                    }
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .frame(minWidth: 340, minHeight: 240)
     }
 }

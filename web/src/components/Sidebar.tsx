@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ActiveView, Folder, Note, SyncStatus, TodoList } from '../types/contract';
 
 interface SidebarProps {
@@ -18,6 +18,8 @@ interface SidebarProps {
   spaceId: string;
   onChangeSpaceId: (spaceId: string) => void;
   onCreateFolder: (name: string) => void;
+  onRenameFolder: (folderId: string, name: string) => void;
+  onDeleteFolder: (folderId: string) => void;
   onReconnectSync: () => void;
 }
 
@@ -37,13 +39,21 @@ export function Sidebar({
   spaceId,
   onChangeSpaceId,
   onCreateFolder,
+  onRenameFolder,
+  onDeleteFolder,
   onReconnectSync,
 }: SidebarProps) {
   const [foldersExpanded, setFoldersExpanded] = useState(true);
   const [tagsExpanded, setTagsExpanded] = useState(true);
   const [addingFolder, setAddingFolder] = useState(false);
   const [folderDraft, setFolderDraft] = useState('');
+  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
   const [spaceDraft, setSpaceDraft] = useState(spaceId);
+
+  useEffect(() => {
+    setSpaceDraft(spaceId);
+  }, [spaceId]);
 
   const liveNotes = notes.filter((n) => !n.deleted);
   const pinnedCount = liveNotes.filter((n) => n.pinned).length;
@@ -161,16 +171,70 @@ export function Sidebar({
                   .sort((a, b) => a.sort_order - b.sort_order)
                   .map((folder) => {
                     const count = liveNotes.filter((n) => n.folder_id === folder.id).length;
+                    if (renamingFolderId === folder.id) {
+                      const commitRename = () => {
+                        const clean = renameDraft.trim();
+                        if (clean && clean !== folder.name) {
+                          onRenameFolder(folder.id, clean);
+                        }
+                        setRenamingFolderId(null);
+                      };
+                      return (
+                        <div key={folder.id} style={{ padding: '3px 6px' }}>
+                          <input
+                            autoFocus
+                            className="form-input"
+                            style={{ width: '100%', padding: '5px 8px', fontSize: 12.5 }}
+                            value={renameDraft}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') commitRename();
+                              if (e.key === 'Escape') setRenamingFolderId(null);
+                            }}
+                            onBlur={commitRename}
+                            aria-label={`Rename folder ${folder.name}`}
+                          />
+                        </div>
+                      );
+                    }
                     return (
-                      <button
-                        key={folder.id}
-                        className={`nav-item ${isSelected('folder', folder.id) ? 'active' : ''}`}
-                        onClick={() => select({ kind: 'folder', folderId: folder.id })}
-                      >
-                        <span className="nav-icon">{folder.icon}</span>
-                        <span className="nav-label">{folder.name}</span>
-                        <span className="nav-count">{count}</span>
-                      </button>
+                      <div key={folder.id} className="nav-item-row">
+                        <button
+                          className={`nav-item ${isSelected('folder', folder.id) ? 'active' : ''}`}
+                          onClick={() => select({ kind: 'folder', folderId: folder.id })}
+                        >
+                          <span className="nav-icon">{folder.icon}</span>
+                          <span className="nav-label">{folder.name}</span>
+                          <span className="nav-count">{count}</span>
+                        </button>
+                        <div className="nav-row-actions">
+                          <button
+                            className="icon-btn"
+                            style={{ width: 20, height: 20, fontSize: 11 }}
+                            title="Rename folder"
+                            aria-label={`Rename folder ${folder.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setRenameDraft(folder.name);
+                              setRenamingFolderId(folder.id);
+                            }}
+                          >
+                            ✎
+                          </button>
+                          <button
+                            className="icon-btn"
+                            style={{ width: 20, height: 20, fontSize: 11, color: 'var(--danger)' }}
+                            title="Delete folder"
+                            aria-label={`Delete folder ${folder.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteFolder(folder.id);
+                            }}
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      </div>
                     );
                   })}
                 {addingFolder && (

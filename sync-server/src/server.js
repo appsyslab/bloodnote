@@ -15,7 +15,7 @@ const DEFAULT_MAX_BODY_BYTES = 1_048_576; // 1 MiB
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, Last-Event-ID",
 };
 
 /**
@@ -62,6 +62,7 @@ function readJsonBody(req, maxBytes) {
       if (total > maxBytes) {
         settled = true;
         chunks.length = 0;
+        req.resume();
         resolve({ ok: false, status: 413, error: "payload_too_large" });
         return;
       }
@@ -102,7 +103,7 @@ function validateDeltaPayload(body) {
   }
 
   for (const field of ["device_id", "hlc", "ciphertext", "nonce"]) {
-    if (typeof body[field] !== "string" || body[field].length === 0) {
+    if (typeof body[field] !== "string" || body[field].trim().length === 0) {
       return { ok: false, error: `${field} must be a non-empty string` };
     }
   }
@@ -182,8 +183,14 @@ export function createSyncServer(options = {}) {
 
   const server = http.createServer(async (req, res) => {
     const method = req.method ?? "GET";
-    const baseUrl = `http://${req.headers.host ?? "localhost"}`;
-    const url = new URL(req.url ?? "/", baseUrl);
+    let url;
+    try {
+      const baseUrl = `http://${req.headers.host ?? "localhost"}`;
+      url = new URL(req.url ?? "/", baseUrl);
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_request" });
+      return;
+    }
     const pathname = url.pathname;
 
     if (method === "OPTIONS") {
@@ -286,7 +293,7 @@ export function createSyncServer(options = {}) {
         : rawLastEventId;
 
       const sinceResult = parseSince(
-        rawSince !== null ? rawSince : lastEventId
+        rawSince !== null && rawSince !== "" ? rawSince : lastEventId
       );
       if (!sinceResult.ok) {
         sendJson(res, 400, { ok: false, error: sinceResult.error });
@@ -359,6 +366,8 @@ export function createSyncServer(options = {}) {
     }
     subscribers.clear();
 
+    server.closeIdleConnections?.();
+
     return new Promise((resolve, reject) => {
       server.close((err) => {
         if (err) reject(err);
@@ -367,7 +376,23 @@ export function createSyncServer(options = {}) {
     });
   }
 
-  return { server, store, close };
+  /**
+   * Return current active SSE subscriber count (optionally for one space).
+   * @param {string} [spaceId]
+   * @returns {number}
+   */
+  function subscriberCount(spaceId) {
+    if (spaceId !== undefined) {
+      return subscribers.get(spaceId)?.size ?? 0;
+    }
+    let total = 0;
+    for (const set of subscribers.values()) {
+      total += set.size;
+    }
+    return total;
+  }
+
+  return { server, store, close, subscriberCount };
 }
 
 function isMainModule() {

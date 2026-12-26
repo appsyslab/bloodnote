@@ -24,7 +24,7 @@ import {
   TodoPriority,
   WorkspaceState,
 } from './types/contract';
-import { uid } from './utils/dates';
+import { toDayKey, uid } from './utils/dates';
 import { CoreWorkerClient } from './worker/coreClient';
 
 const STORAGE_DEVICE_KEY = 'bloodnote_device_id';
@@ -80,12 +80,27 @@ export default function App() {
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileShowList, setMobileShowList] = useState(false);
+  const [toast, setToast] = useState<{ message: string; onUndo?: () => void } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const workerRef = useRef<CoreWorkerClient | null>(null);
   const storageRef = useRef<StoragePort | null>(null);
   const syncRef = useRef<SyncAdapter | null>(null);
   const stateRef = useRef<WorkspaceState>(state);
   stateRef.current = state;
+  // Serializes all worker dispatch & merge calls to eliminate stale-state races
+  const opQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+
+  const showToast = useCallback((message: string, onUndo?: () => void) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ message, onUndo });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, onUndo ? 5000 : 2800);
+  }, []);
 
   // Apply theme attribute
   useEffect(() => {
@@ -121,36 +136,48 @@ export default function App() {
   }, []);
 
   const dispatch = useCallback(
-    async (type: CommandType, payload: Record<string, unknown>, shouldSync = true) => {
-      const worker = workerRef.current;
-      const storage = storageRef.current;
-      if (!worker || !storage) return null;
+    (type: CommandType, payload: Record<string, unknown>, shouldSync = true) => {
+      const run = async () => {
+        const worker = workerRef.current;
+        const storage = storageRef.current;
+        if (!worker || !storage) return null;
 
-      const cmd = {
-        type,
-        now_iso: new Date().toISOString(),
-        device_id: deviceId,
-        payload,
-      };
-      const res = await worker.dispatch(stateRef.current, cmd);
-      setEngine(worker.engine);
-      if (!res.ok) return res;
+        const cmd = {
+          type,
+          now_iso: new Date().toISOString(),
+          device_id: deviceId,
+          payload,
+        };
+        const res = await worker.dispatch(stateRef.current, cmd);
+        setEngine(worker.engine);
+        if (!res.ok) return res;
 
-      stateRef.current = res.state;
-      setState(res.state);
-      setHabitStats(res.habit_stats);
-      await storage.saveSnapshot(spaceId, res.state);
+        stateRef.current = res.state;
+        setState(res.state);
+        setHabitStats(res.habit_stats);
+        await storage.saveSnapshot(spaceId, res.state);
 
-      if (shouldSync && res.delta) {
-        const sync = syncRef.current;
-        if (sync && sync.status === 'synced') {
-          setSyncStatus('syncing');
-          const pushed = await sync.pushDelta(res.delta);
-          if (pushed.ok) {
-            if (typeof pushed.seq === 'number') {
-              await storage.saveCursor(spaceId, pushed.seq);
+        if (shouldSync && res.delta) {
+          const sync = syncRef.current;
+          if (sync && sync.status === 'synced') {
+            setSyncStatus('syncing');
+            const pushed = await sync.pushDelta(res.delta);
+            if (pushed.ok) {
+              if (typeof pushed.seq === 'number') {
+                await storage.saveCursor(spaceId, pushed.seq);
+              }
+              setSyncStatus('synced');
+            } else {
+              await storage.enqueueDelta({
+                id: uid('q'),
+                spaceId,
+                delta: res.delta,
+                createdAt: cmd.now_iso,
+              });
+              const q = await storage.loadPendingDeltas(spaceId);
+              setPendingCount(q.length);
+              setSyncStatus('offline');
             }
-            setSyncStatus('synced');
           } else {
             await storage.enqueueDelta({
               id: uid('q'),
@@ -160,20 +187,13 @@ export default function App() {
             });
             const q = await storage.loadPendingDeltas(spaceId);
             setPendingCount(q.length);
-            setSyncStatus('offline');
           }
-        } else {
-          await storage.enqueueDelta({
-            id: uid('q'),
-            spaceId,
-            delta: res.delta,
-            createdAt: cmd.now_iso,
-          });
-          const q = await storage.loadPendingDeltas(spaceId);
-          setPendingCount(q.length);
         }
-      }
-      return res;
+        return res;
+      };
+      const task = opQueueRef.current.then(run, run);
+      opQueueRef.current = task.catch(() => {});
+      return task;
     },
     [deviceId, spaceId]
   );
@@ -206,7 +226,7 @@ export default function App() {
           setHabitStats(seedRes.habit_stats);
         }
       } else {
-        const today = new Date().toISOString().slice(0, 10);
+        const today = toDayKey();
         const stats = await worker.habitStats(loaded, today);
         if (!cancelled) setHabitStats(stats);
       }
@@ -233,15 +253,19 @@ export default function App() {
         spaceId,
         deviceId,
         sinceSeq: cursor,
-        onRemoteDelta: async (delta: SyncDelta, seq: number) => {
-          const merged = await worker.merge(stateRef.current, delta);
-          if (merged.ok) {
-            stateRef.current = merged.state;
-            setState(merged.state);
-            setHabitStats(merged.habit_stats);
-            await storage.saveSnapshot(spaceId, merged.state);
-          }
-          await storage.saveCursor(spaceId, seq);
+        onRemoteDelta: (delta: SyncDelta, seq: number) => {
+          const runMerge = async () => {
+            const merged = await worker.merge(stateRef.current, delta);
+            if (merged.ok) {
+              stateRef.current = merged.state;
+              setState(merged.state);
+              setHabitStats(merged.habit_stats);
+              await storage.saveSnapshot(spaceId, merged.state);
+            }
+            await storage.saveCursor(spaceId, seq);
+          };
+          const task = opQueueRef.current.then(runMerge, runMerge);
+          opQueueRef.current = task.catch(() => {});
         },
         onStatusChange: (status: SyncStatus) => {
           setSyncStatus(status);
@@ -291,14 +315,14 @@ export default function App() {
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setQuickSearchOpen((o) => !o);
-      } else if (mod && e.key.toLowerCase() === 'n') {
+      } else if (mod && e.key.toLowerCase() === 'n' && !quickSearchOpen) {
         e.preventDefault();
         void handleCreateNote();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleCreateNote]);
+  }, [handleCreateNote, quickSearchOpen]);
 
   const handleSearch = useCallback(async (query: string): Promise<SearchHit[]> => {
     const worker = workerRef.current;
@@ -360,10 +384,34 @@ export default function App() {
 
   const handleDeleteNote = useCallback(async () => {
     if (!activeNote) return;
-    await dispatch('note.delete', { id: activeNote.id });
-    const next = stateRef.current.notes.find((n) => !n.deleted && n.id !== activeNote.id);
-    setSelectedNoteId(next?.id ?? null);
-  }, [activeNote, dispatch]);
+    const deletedNote = activeNote;
+    await dispatch('note.delete', { id: deletedNote.id });
+
+    // Pick the next note inside the current view so deleting inside a folder/tag stays put
+    const remaining = stateRef.current.notes
+      .filter((n) => {
+        if (n.deleted || n.id === deletedNote.id) return false;
+        if (activeView.kind === 'pinned') return n.pinned;
+        if (activeView.kind === 'folder') return n.folder_id === activeView.folderId;
+        if (activeView.kind === 'tag') return n.tags.includes(activeView.tag);
+        return true;
+      })
+      .sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
+    setSelectedNoteId(remaining[0]?.id ?? null);
+
+    showToast(`Deleted "${deletedNote.title || 'Untitled Note'}"`, () => {
+      void dispatch('note.upsert', {
+        id: deletedNote.id,
+        folder_id: deletedNote.folder_id,
+        title: deletedNote.title,
+        body_md: deletedNote.body_md,
+        tags: deletedNote.tags,
+        pinned: deletedNote.pinned,
+        deleted: false,
+      });
+      setSelectedNoteId(deletedNote.id);
+    });
+  }, [activeNote, activeView, dispatch, showToast]);
 
   const handleCreateFolder = useCallback(
     (name: string) => {
@@ -379,22 +427,83 @@ export default function App() {
     [dispatch, state.folders.length]
   );
 
-  const handleCreateList = useCallback(() => {
-    const name = window.prompt('New list name:');
-    if (!name || !name.trim()) return;
-    const id = uid('lst');
-    const palette = ['#D4962A', '#34A853', '#4F7CAC', '#8B5CF6', '#E07A5F'];
-    const color = palette[state.todo_lists.length % palette.length];
-    void dispatch('todo_list.upsert', {
-      id,
-      name: name.trim(),
-      icon: '📋',
-      color,
-      sort_order: state.todo_lists.length * 10 + 10,
-    });
-    setSelectedListId(id);
-    setActiveView({ kind: 'todos', listId: id });
-  }, [dispatch, state.todo_lists.length]);
+  const handleRenameFolder = useCallback(
+    (folderId: string, name: string) => {
+      const existing = stateRef.current.folders.find((f) => f.id === folderId);
+      if (!existing) return;
+      void dispatch('folder.upsert', {
+        id: folderId,
+        name,
+        icon: existing.icon,
+        sort_order: existing.sort_order,
+      });
+    },
+    [dispatch]
+  );
+
+  const handleDeleteFolder = useCallback(
+    (folderId: string) => {
+      const existing = stateRef.current.folders.find((f) => f.id === folderId);
+      if (!existing) return;
+      void dispatch('folder.delete', { id: folderId });
+      if (activeView.kind === 'folder' && activeView.folderId === folderId) {
+        setActiveView({ kind: 'all' });
+      }
+      showToast(`Deleted folder "${existing.name}"`, () => {
+        void dispatch('folder.upsert', {
+          id: existing.id,
+          name: existing.name,
+          icon: existing.icon,
+          sort_order: existing.sort_order,
+          deleted: false,
+        });
+      });
+    },
+    [activeView, dispatch, showToast]
+  );
+
+  const handleCreateList = useCallback(
+    (name: string) => {
+      const clean = name.trim();
+      if (!clean) return;
+      const id = uid('lst');
+      const palette = ['#D4962A', '#34A853', '#4F7CAC', '#8B5CF6', '#E07A5F'];
+      const color = palette[state.todo_lists.length % palette.length];
+      void dispatch('todo_list.upsert', {
+        id,
+        name: clean,
+        icon: '📋',
+        color,
+        sort_order: state.todo_lists.length * 10 + 10,
+      });
+      setSelectedListId(id);
+      setActiveView({ kind: 'todos', listId: id });
+    },
+    [dispatch, state.todo_lists.length]
+  );
+
+  const handleDeleteList = useCallback(
+    (listId: string) => {
+      const existing = stateRef.current.todo_lists.find((l) => l.id === listId);
+      if (!existing) return;
+      void dispatch('todo_list.delete', { id: listId });
+      if (selectedListId === listId) {
+        const next = stateRef.current.todo_lists.find((l) => !l.deleted && l.id !== listId);
+        setSelectedListId(next?.id ?? null);
+      }
+      showToast(`Deleted list "${existing.name}"`, () => {
+        void dispatch('todo_list.upsert', {
+          id: existing.id,
+          name: existing.name,
+          icon: existing.icon,
+          color: existing.color,
+          sort_order: existing.sort_order,
+          deleted: false,
+        });
+      });
+    },
+    [dispatch, selectedListId, showToast]
+  );
 
   const handleCreateHabit = useCallback(
     (data: { name: string; icon: string; color: string; cadence: HabitCadence }) => {
@@ -414,6 +523,16 @@ export default function App() {
   const handleArchiveHabit = useCallback(
     (habit: Habit) => {
       void dispatch('habit.upsert', { id: habit.id, archived: true });
+      showToast(`Archived "${habit.name}"`, () => {
+        void dispatch('habit.upsert', { id: habit.id, archived: false });
+      });
+    },
+    [dispatch, showToast]
+  );
+
+  const handleChangeHabitCadence = useCallback(
+    (habit: Habit, cadence: HabitCadence) => {
+      void dispatch('habit.upsert', { id: habit.id, cadence });
     },
     [dispatch]
   );
@@ -499,6 +618,8 @@ export default function App() {
           spaceId={spaceId}
           onChangeSpaceId={handleChangeSpace}
           onCreateFolder={handleCreateFolder}
+          onRenameFolder={handleRenameFolder}
+          onDeleteFolder={handleDeleteFolder}
           onReconnectSync={() => void syncRef.current?.connect()}
         />
 
@@ -524,6 +645,7 @@ export default function App() {
               setMobileShowList(false);
             }}
             onCreateList={handleCreateList}
+            onDeleteList={handleDeleteList}
             onOpenMobileMenu={() => setMobileMenuOpen(true)}
             mobileShow={mobileShowList}
           />
@@ -539,6 +661,7 @@ export default function App() {
             }
             onCreateHabit={handleCreateHabit}
             onArchiveHabit={handleArchiveHabit}
+            onChangeCadence={handleChangeHabitCadence}
             onOpenMobileMenu={() => setMobileMenuOpen(true)}
           />
         ) : activeView.kind === 'todos' ? (
@@ -578,6 +701,23 @@ export default function App() {
         onSearch={handleSearch}
         onSelectHit={handleSelectSearchHit}
       />
+
+      {toast && (
+        <div className="toast-banner" role="status" aria-live="polite">
+          <span>{toast.message}</span>
+          {toast.onUndo && (
+            <button
+              className="toast-undo-btn"
+              onClick={() => {
+                toast.onUndo?.();
+                setToast(null);
+              }}
+            >
+              Undo
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

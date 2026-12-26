@@ -1,8 +1,9 @@
 /// <reference lib="webworker" />
 
 // Dedicated Web Worker hosting the Bloodnote Core.
-// Attempts to load `/companion_core.wasm` (matching CONTRACT.md C-ABI exports).
-// Falls back seamlessly to the 1:1 TypeScript mirror when Wasm is not yet built.
+// Loads `/companion_core.wasm` (compiled from pure Blood v0.0.23 core, zero imports).
+// Falls back cleanly to the 1:1 TypeScript mirror when Wasm is unavailable or for
+// command/delta shapes not yet handled by the Wasm build.
 
 import {
   computeHabitStats,
@@ -23,6 +24,7 @@ import {
 
 interface WasmCoreExports {
   memory: WebAssembly.Memory;
+  __wasm_call_ctors?: () => void;
   companion_version: () => number;
   companion_dispatch: (
     statePtr: number,
@@ -56,6 +58,10 @@ interface WasmCoreExports {
     outPtr: number,
     outCap: number
   ) => number;
+  // Blood v0.0.23 2-arg allocator
+  blood_alloc?: (size: number, align: number) => number;
+  blood_free?: (ptr: number, size: number) => void;
+  // Optional libc fallback allocator
   malloc?: (size: number) => number;
   free?: (ptr: number) => void;
 }
@@ -81,6 +87,9 @@ async function tryInitWasm(): Promise<EngineMode> {
     }
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const exports = instance.exports as unknown as WasmCoreExports;
+    if (typeof exports.__wasm_call_ctors === 'function') {
+      exports.__wasm_call_ctors();
+    }
     if (
       typeof exports.companion_version === 'function' &&
       typeof exports.companion_dispatch === 'function' &&
@@ -105,34 +114,82 @@ function ensureInit(): Promise<EngineMode> {
   return wasmInitPromise;
 }
 
+function allocBuffer(w: WasmCoreExports, size: number): { ptr: number; size: number } | null {
+  const safeSize = Math.max(1, size);
+  if (typeof w.blood_alloc === 'function' && typeof w.blood_free === 'function') {
+    const ptr = w.blood_alloc(safeSize, 8);
+    return ptr ? { ptr, size: safeSize } : null;
+  }
+  if (typeof w.malloc === 'function' && typeof w.free === 'function') {
+    const ptr = w.malloc(safeSize);
+    return ptr ? { ptr, size: safeSize } : null;
+  }
+  return null;
+}
+
+function freeBuffer(w: WasmCoreExports, buf: { ptr: number; size: number }): void {
+  if (typeof w.blood_free === 'function') {
+    w.blood_free(buf.ptr, buf.size);
+  } else if (typeof w.free === 'function') {
+    w.free(buf.ptr);
+  }
+}
+
 function callWasmBinary(
-  fn: (aPtr: number, aLen: number, bPtr: number, bLen: number, outPtr: number, outCap: number) => number,
+  fn: (
+    aPtr: number,
+    aLen: number,
+    bPtr: number,
+    bLen: number,
+    outPtr: number,
+    outCap: number
+  ) => number,
   aStr: string,
   bStr: string
 ): string | null {
   const w = wasmExports;
-  if (!w || !w.malloc || !w.free) return null;
+  if (!w) return null;
+
   const aBytes = textEncoder.encode(aStr);
   const bBytes = textEncoder.encode(bStr);
-  const outCap = Math.max(64 * 1024, (aBytes.length + bBytes.length) * 4);
+  let outCap = Math.max(64 * 1024, (aBytes.length + bBytes.length) * 4);
 
-  const aPtr = w.malloc(aBytes.length);
-  const bPtr = w.malloc(bBytes.length);
-  const outPtr = w.malloc(outCap);
+  const aBuf = allocBuffer(w, aBytes.length);
+  const bBuf = allocBuffer(w, bBytes.length);
+  if (!aBuf || !bBuf) {
+    if (aBuf) freeBuffer(w, aBuf);
+    if (bBuf) freeBuffer(w, bBuf);
+    return null;
+  }
+
   try {
-    const mem = new Uint8Array(w.memory.buffer);
-    mem.set(aBytes, aPtr);
-    mem.set(bBytes, bPtr);
-    const written = fn(aPtr, aBytes.length, bPtr, bBytes.length, outPtr, outCap);
-    if (written < 0) return null;
-    const outMem = new Uint8Array(w.memory.buffer, outPtr, written);
-    return textDecoder.decode(outMem);
+    // Re-read memory.buffer after every allocation in case Wasm memory grew
+    new Uint8Array(w.memory.buffer).set(aBytes, aBuf.ptr);
+    new Uint8Array(w.memory.buffer).set(bBytes, bBuf.ptr);
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const outBuf = allocBuffer(w, outCap);
+      if (!outBuf) return null;
+      try {
+        const written = fn(aBuf.ptr, aBytes.length, bBuf.ptr, bBytes.length, outBuf.ptr, outCap);
+        if (written === -2) {
+          // Buffer too small: double and retry
+          outCap *= 2;
+          continue;
+        }
+        if (written < 0) return null;
+        const outMem = new Uint8Array(w.memory.buffer, outBuf.ptr, written);
+        return textDecoder.decode(outMem);
+      } finally {
+        freeBuffer(w, outBuf);
+      }
+    }
+    return null;
   } catch {
     return null;
   } finally {
-    w.free(aPtr);
-    w.free(bPtr);
-    w.free(outPtr);
+    freeBuffer(w, aBuf);
+    freeBuffer(w, bBuf);
   }
 }
 
@@ -166,7 +223,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
             JSON.stringify(msg.state ?? emptyState()),
             JSON.stringify(msg.cmd)
           );
-          if (out) res = JSON.parse(out) as CoreResponse;
+          if (out) {
+            const parsed = JSON.parse(out) as CoreResponse;
+            if (parsed && typeof parsed.ok === 'boolean' && parsed.state) {
+              res = parsed;
+            }
+          }
         }
         if (!res) {
           res = dispatchCommand(msg.state ?? emptyState(), msg.cmd);
@@ -183,7 +245,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
             JSON.stringify(msg.state ?? emptyState()),
             JSON.stringify(msg.delta)
           );
-          if (out) res = JSON.parse(out) as CoreResponse;
+          if (out) {
+            const parsed = JSON.parse(out) as CoreResponse;
+            // Only accept Wasm merge if it returned a valid envelope with applied delta
+            // (Web's { kind, entity } delta shape may not be parsed by Blood's { entity, payload } delta parser).
+            if (parsed && parsed.ok && parsed.state && parsed.delta && parsed.delta.entries.length > 0) {
+              res = parsed;
+            }
+          }
         }
         if (!res) {
           res = mergeDelta(msg.state ?? emptyState(), msg.delta);
@@ -202,7 +271,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           );
           if (out) {
             const parsed = JSON.parse(out);
-            if (Array.isArray(parsed)) hits = parsed as SearchHit[];
+            if (Array.isArray(parsed)) {
+              hits = parsed as SearchHit[];
+            } else if (parsed && Array.isArray(parsed.hits)) {
+              hits = parsed.hits as SearchHit[];
+            }
           }
         }
         if (!hits) {
@@ -214,7 +287,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       }
       case 'habit_stats': {
         let stats: HabitStats[] | null = null;
-        if (mode === 'wasm' && wasmExports && typeof wasmExports.companion_habit_stats === 'function') {
+        if (
+          mode === 'wasm' &&
+          wasmExports &&
+          typeof wasmExports.companion_habit_stats === 'function'
+        ) {
           const out = callWasmBinary(
             wasmExports.companion_habit_stats,
             JSON.stringify(msg.state ?? emptyState()),
@@ -222,7 +299,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           );
           if (out) {
             const parsed = JSON.parse(out);
-            if (Array.isArray(parsed)) stats = parsed as HabitStats[];
+            if (Array.isArray(parsed)) {
+              stats = parsed as HabitStats[];
+            } else if (parsed && Array.isArray(parsed.habit_stats)) {
+              stats = parsed.habit_stats as HabitStats[];
+            }
           }
         }
         if (!stats) {

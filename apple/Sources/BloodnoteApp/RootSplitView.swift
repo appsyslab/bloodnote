@@ -19,6 +19,9 @@ struct RootSplitView: View {
         .sheet(isPresented: $showSyncSheet) {
             SyncSettingsSheet(store: store)
         }
+        .onChange(of: store.selectedView) { _, _ in
+            store.syncSelectionToView()
+        }
     }
 
     @ViewBuilder

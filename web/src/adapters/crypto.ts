@@ -25,11 +25,13 @@ function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
 const keyCache = new Map<string, CryptoKey>();
 
 export async function deriveSpaceKey(spaceId: string, passphrase?: string): Promise<CryptoKey> {
-  const cacheKey = `${spaceId}::${passphrase ?? 'default-local'}`;
+  const normalizedPass = passphrase ?? '';
+  const cacheKey = `${spaceId}::${normalizedPass}`;
   const cached = keyCache.get(cacheKey);
   if (cached) return cached;
 
-  const secret = passphrase && passphrase.length > 0 ? passphrase : `bloodnote-space:${spaceId}`;
+  // Canonical key derivation matching Apple CryptoBox.swift: "bloodnote:<spaceId>:<passphrase>"
+  const secret = `bloodnote:${spaceId}:${normalizedPass}`;
   const rawMaterial = await crypto.subtle.digest('SHA-256', encoder.encode(secret));
   const key = await crypto.subtle.importKey(
     'raw',

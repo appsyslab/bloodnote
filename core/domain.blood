@@ -463,21 +463,33 @@ pub fn compute_habit_stats(habit: Habit, logs: [HabitLog], today_key: str) -> Ha
     // Best streak across all logged days
     let best_streak: i64 = 0
     if habit.cadence == "weekly" {
-        let seen_weeks: Vec<i64> = []
+        let target = if habit.target_per_period > 0 { habit.target_per_period } else { 1 }
+        let week_ids: Vec<i64> = []
+        let week_counts: Vec<i64> = []
         for d in unique {
             let wk = if d >= 0 { (d + 3) / 7 } else { (d - 3) / 7 }
-            seen_weeks.push(wk)
+            let n = week_ids.len()
+            if n > 0 && week_ids[n - 1] == wk {
+                week_counts[n - 1] = week_counts[n - 1] + 1
+            } else {
+                week_ids.push(wk)
+                week_counts.push(1)
+            }
         }
         let run: i64 = 0
         let has_p = false
         let prev_wk: i64 = 0
-        for wk in seen_weeks {
+        for i in 0..week_ids.len() {
+            if week_counts[i] < target {
+                has_p = false
+                run = 0
+                continue
+            }
+            let wk = week_ids[i]
             if !has_p {
                 run = 1
                 prev_wk = wk
                 has_p = true
-            } else if wk == prev_wk {
-                continue
             } else if wk == prev_wk + 1 {
                 run += 1
                 prev_wk = wk
@@ -488,6 +500,9 @@ pub fn compute_habit_stats(habit: Habit, logs: [HabitLog], today_key: str) -> Ha
             if run > best_streak {
                 best_streak = run
             }
+        }
+        if current_streak > best_streak {
+            best_streak = current_streak
         }
     } else {
         let run: i64 = 0
@@ -822,23 +837,39 @@ priv fn json_str_field(raw: str, key: str) -> Option<str> {
 
 priv fn json_payload_slice(raw: str) -> Option<str> {
     let needle = "\"payload\""
-    let idx = try raw.find(needle)
-    let .Ok(start_key) = idx else { return .None }
-    let after_key = start_key + needle.len()
-    let colon_rel = try raw[after_key..].find(":")
-    let .Ok(off) = colon_rel else { return .None }
-    let pos = after_key + off + 1
-    // Skip whitespace
-    let cur: u64 = pos
-    loop (i: u64 = cur) {
-        if i >= raw.len() {
-            return .None
+    let cur: u64 = 0
+    let search_from: u64 = 0
+    loop (from: u64 = search_from) {
+        let .Ok(start_key) = try raw.find_from(needle, from) else { return .None }
+        let after_key = start_key + needle.len()
+        // Skip whitespace and verify next non-whitespace byte is ':' (58)
+        let j: u64 = after_key
+        loop (k: u64 = j) {
+            if k >= raw.len() {
+                return .None
+            }
+            let b = raw.byte(k)
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                continue(k + 1)
+            }
+            j = k
+            break
         }
-        let b = raw.byte(i)
-        if b == 32 || b == 9 || b == 10 || b == 13 {
-            continue(i + 1)
+        if raw.byte(j) != 58 {
+            continue(after_key)
         }
-        cur = i
+        let pos = j + 1
+        loop (k: u64 = pos) {
+            if k >= raw.len() {
+                return .None
+            }
+            let b = raw.byte(k)
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                continue(k + 1)
+            }
+            cur = k
+            break
+        }
         break
     }
     if raw.byte(cur) != 123 {

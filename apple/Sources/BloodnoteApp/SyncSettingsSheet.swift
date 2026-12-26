@@ -25,6 +25,12 @@ struct SyncSettingsSheet: View {
                     TextField("Server URL", text: $serverURLString)
                     TextField("Space ID", text: $spaceId)
                     SecureField("E2EE Passphrase", text: $passphrase)
+                    if store.syncPort != nil {
+                        Button("Disconnect (Local Only)", role: .destructive) {
+                            store.disconnectSync()
+                            statusMessage = "Switched to local-only mode."
+                        }
+                    }
                 }
 
                 if let statusMessage {
@@ -32,6 +38,14 @@ struct SyncSettingsSheet: View {
                         Text(statusMessage)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let err = store.lastError {
+                    Section("Last Error") {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
                     }
                 }
             }
@@ -49,18 +63,22 @@ struct SyncSettingsSheet: View {
                 }
             }
         }
-        .frame(minWidth: 420, minHeight: 340)
+        .frame(minWidth: 420, minHeight: 360)
     }
 
     private func connectAndSync() {
-        guard let url = URL(string: serverURLString.trimmingCharacters(in: .whitespaces)) else {
-            statusMessage = "Invalid server URL."
+        let trimmed = serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host, !host.isEmpty else {
+            statusMessage = "Enter a valid http:// or https:// server URL."
             return
         }
         let crypto = CryptoBox(passphrase: passphrase, spaceId: spaceId)
         let client = SyncClient(baseURL: url, spaceId: spaceId, crypto: crypto)
         store.syncPort = client
-        statusMessage = "Syncing with \(url.host ?? serverURLString)…"
+        statusMessage = "Syncing with \(host)…"
         Task {
             await store.syncNow(spaceId: spaceId)
             statusMessage = store.syncState.label

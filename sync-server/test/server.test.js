@@ -27,6 +27,7 @@ async function startTempServer(opts = {}) {
   return {
     baseUrl,
     dataDir,
+    instance,
     async stop() {
       await instance.close();
       if (ownDataDir) {
@@ -128,7 +129,7 @@ test("OPTIONS preflight returns 204 with CORS headers", async () => {
     assert.equal(res.status, 204);
     assert.equal(res.headers.get("access-control-allow-origin"), "*");
     assert.equal(res.headers.get("access-control-allow-methods"), "GET,POST,OPTIONS");
-    assert.equal(res.headers.get("access-control-allow-headers"), "Content-Type");
+    assert.equal(res.headers.get("access-control-allow-headers"), "Content-Type, Last-Event-ID");
   } finally {
     await srv.stop();
   }
@@ -251,6 +252,14 @@ test("validation rejects invalid payloads, spaceIds, since params, and oversized
     assert.equal(res.status, 400);
     assert.equal(res.headers.get("access-control-allow-origin"), "*");
 
+    // Whitespace-only required field
+    res = await fetch(`${srv.baseUrl}/v1/spaces/demo/deltas`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(sampleDelta({ device_id: "   " })),
+    });
+    assert.equal(res.status, 400);
+
     // Invalid version
     res = await fetch(`${srv.baseUrl}/v1/spaces/demo/deltas`, {
       method: "POST",
@@ -369,4 +378,133 @@ test("SSE /events supports Last-Event-ID replay and emits keepalive comments", a
   } finally {
     await srv.stop();
   }
+});
+
+test("recovery skips corrupt trailing JSONL line without newline and keeps subsequent appends valid", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodnote-corrupt-"));
+  try {
+    const filePath = path.join(dataDir, "recover.jsonl");
+    const validLine = JSON.stringify({
+      seq: 1,
+      space_id: "recover",
+      device_id: "web-01",
+      hlc: "2026-12-26T06:00:00Z#0001#web-01",
+      ciphertext: "ok-1",
+      nonce: "AAECAwQFBgcICQoL",
+      version: 1,
+      received_at: "2026-12-26T06:00:00.000Z",
+    });
+    // Deliberately append a truncated/corrupt line with NO trailing newline
+    fs.writeFileSync(filePath, `${validLine}\n{"seq":2,"truncated":`, "utf8");
+
+    const srv = await startTempServer({ dataDir });
+    try {
+      const postRes = await fetch(`${srv.baseUrl}/v1/spaces/recover/deltas`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sampleDelta({ ciphertext: "ok-2" })),
+      });
+      assert.equal(postRes.status, 201);
+      assert.equal((await postRes.json()).seq, 2);
+    } finally {
+      await srv.stop();
+    }
+
+    // Restart again to verify the newly appended line was written cleanly on its own line
+    const srv2 = await startTempServer({ dataDir });
+    try {
+      const getRes = await fetch(`${srv2.baseUrl}/v1/spaces/recover/deltas?since=0`);
+      const body = await getRes.json();
+      assert.equal(body.latest_seq, 2);
+      assert.equal(body.deltas.length, 2);
+      assert.equal(body.deltas[0].ciphertext, "ok-1");
+      assert.equal(body.deltas[1].ciphertext, "ok-2");
+    } finally {
+      await srv2.stop();
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("concurrent POSTs assign strictly unique monotonic seq values", async () => {
+  const srv = await startTempServer();
+  try {
+    const count = 20;
+    const responses = await Promise.all(
+      Array.from({ length: count }, (_, i) =>
+        fetch(`${srv.baseUrl}/v1/spaces/concurrent/deltas`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(sampleDelta({ ciphertext: `c-${i}` })),
+        }).then(async (res) => {
+          assert.equal(res.status, 201);
+          return res.json();
+        })
+      )
+    );
+
+    const seqs = responses.map((r) => r.seq).sort((a, b) => a - b);
+    assert.deepEqual(
+      seqs,
+      Array.from({ length: count }, (_, i) => i + 1)
+    );
+
+    const listRes = await fetch(`${srv.baseUrl}/v1/spaces/concurrent/deltas?since=0`);
+    const listBody = await listRes.json();
+    assert.equal(listBody.latest_seq, count);
+    assert.equal(listBody.deltas.length, count);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test("SSE ?since= takes precedence over Last-Event-ID and cleans up disconnected subscribers", async () => {
+  const srv = await startTempServer();
+  try {
+    for (let i = 1; i <= 3; i++) {
+      await fetch(`${srv.baseUrl}/v1/spaces/prec/deltas`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sampleDelta({ ciphertext: `m-${i}` })),
+      });
+    }
+
+    const raw = await readSse(`${srv.baseUrl}/v1/spaces/prec/events?since=2`, {
+      headers: { "Last-Event-ID": "0" },
+      until: (text) => parseSseDeltas(text).length >= 1,
+    });
+
+    const events = parseSseDeltas(raw);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].id, 3);
+    assert.equal(events[0].data.ciphertext, "m-3");
+
+    // Allow close event to propagate and confirm subscriber entry is removed
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(srv.instance.subscriberCount("prec"), 0);
+    assert.equal(srv.instance.subscriberCount(), 0);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test("graceful close terminates active SSE streams cleanly", async () => {
+  const srv = await startTempServer({ keepaliveMs: 5000 });
+  const controller = new AbortController();
+  const res = await fetch(`${srv.baseUrl}/v1/spaces/shutdown/events`, {
+    signal: controller.signal,
+  });
+  assert.equal(res.status, 200);
+  const reader = res.body.getReader();
+  await reader.read(); // read initial ": connected\n\n"
+  assert.equal(srv.instance.subscriberCount("shutdown"), 1);
+
+  await srv.stop();
+  assert.equal(srv.instance.subscriberCount(), 0);
+
+  // Stream should end cleanly after server close
+  const { done } = await reader.read();
+  assert.equal(done, true);
+  controller.abort();
 });

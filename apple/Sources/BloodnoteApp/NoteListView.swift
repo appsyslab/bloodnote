@@ -53,8 +53,48 @@ struct NoteListView: View {
         }
         .overlay {
             if store.filteredNotes.isEmpty {
-                ContentUnavailableView.search(text: store.searchQuery)
+                if !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ContentUnavailableView.search(text: store.searchQuery)
+                } else {
+                    ContentUnavailableView {
+                        Label(emptyTitle, systemImage: emptyIcon)
+                    } description: {
+                        Text(emptyDescription)
+                    } actions: {
+                        Button("New Note") {
+                            Task { await store.createNote() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
             }
+        }
+    }
+
+    private var emptyTitle: String {
+        switch store.selectedView {
+        case .pinned: return "No Pinned Notes"
+        case .folder: return "Empty Folder"
+        case .tag(let tag): return "No Notes Tagged #\(tag)"
+        default: return "No Notes Yet"
+        }
+    }
+
+    private var emptyIcon: String {
+        switch store.selectedView {
+        case .pinned: return "pin.slash"
+        case .folder: return "folder"
+        case .tag: return "tag"
+        default: return "note.text"
+        }
+    }
+
+    private var emptyDescription: String {
+        switch store.selectedView {
+        case .pinned: return "Pin important notes to keep them at the top."
+        case .folder: return "Create a note inside this folder to get started."
+        case .tag: return "Add this tag to a note or create a new one."
+        default: return "Create your first note to get started."
         }
     }
 

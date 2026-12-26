@@ -139,4 +139,35 @@ final class CompanionCoreTests: XCTestCase {
         XCTAssertEqual(res.notes.map(\.id), ["n1"])
         XCTAssertEqual(res.todos.map(\.id), ["t1"])
     }
+
+    @MainActor
+    func testStoreFolderRenameDeleteAndViewAwareNoteCreation() async {
+        let store = CompanionStore(engine: engine, storage: nil, deviceId: "qa-mac")
+        await store.createFolder(name: "Scratch")
+        guard let folder = store.state.activeFolders.first(where: { $0.name == "Scratch" }) else {
+            return XCTFail("Expected created folder")
+        }
+
+        store.selectedView = .folder(folder.id)
+        await store.createNote()
+        let noteId = store.selectedNoteId
+        XCTAssertEqual(store.selectedNote?.folderId, folder.id)
+
+        await store.renameFolder(id: folder.id, name: "Archive")
+        XCTAssertEqual(store.state.activeFolders.first(where: { $0.id == folder.id })?.name, "Archive")
+
+        await store.deleteFolder(id: folder.id)
+        XCTAssertNil(store.state.activeFolders.first(where: { $0.id == folder.id }))
+        XCTAssertEqual(store.selectedView, .allNotes)
+        XCTAssertNil(store.state.activeNotes.first(where: { $0.id == noteId })?.folderId)
+
+        // Creating inside Pinned pins the new note; inside a Tag applies the tag.
+        store.selectedView = .pinned
+        await store.createNote()
+        XCTAssertEqual(store.selectedNote?.pinned, true)
+
+        store.selectedView = .tag("focus")
+        await store.createNote()
+        XCTAssertEqual(store.selectedNote?.tags, ["focus"])
+    }
 }

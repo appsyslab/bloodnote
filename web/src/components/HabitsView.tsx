@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Habit, HabitCadence, HabitLog, HabitStats } from '../types/contract';
 import { formatHeaderDate, getLastNDays, toDayKey } from '../utils/dates';
 
@@ -14,6 +14,7 @@ interface HabitsViewProps {
     cadence: HabitCadence;
   }) => void;
   onArchiveHabit: (habit: Habit) => void;
+  onChangeCadence: (habit: Habit, cadence: HabitCadence) => void;
   onOpenMobileMenu: () => void;
 }
 
@@ -27,9 +28,19 @@ export function HabitsView({
   onToggleLog,
   onCreateHabit,
   onArchiveHabit,
+  onChangeCadence,
   onOpenMobileMenu,
 }: HabitsViewProps) {
   const [modalOpen, setModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModalOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [modalOpen]);
   const [name, setName] = useState('');
   const [icon, setIcon] = useState('✨');
   const [color, setColor] = useState(COLORS[0]);
@@ -112,7 +123,16 @@ export function HabitsView({
                       {doneToday ? `${habit.icon} ` : ''}
                       {habit.name}
                     </div>
-                    <div className="habit-cadence">{habit.cadence} cadence</div>
+                    <select
+                      className="habit-cadence-select"
+                      value={habit.cadence}
+                      onChange={(e) => onChangeCadence(habit, e.target.value as HabitCadence)}
+                      aria-label={`${habit.name} cadence`}
+                    >
+                      <option value="daily">Daily cadence</option>
+                      <option value="weekdays">Weekdays cadence</option>
+                      <option value="weekly">Weekly cadence</option>
+                    </select>
                   </div>
                   <button
                     className="icon-btn"

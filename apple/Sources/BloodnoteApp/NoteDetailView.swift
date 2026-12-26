@@ -65,7 +65,7 @@ struct NoteDetailView: View {
 
                     Spacer()
 
-                    Text("\(note.wordCount) words")
+                    Text("\(liveWordCount) words")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.tertiary)
                 }
@@ -154,6 +154,10 @@ struct NoteDetailView: View {
         let text: String
     }
 
+    private var liveWordCount: Int {
+        bodyMd.split { $0.isWhitespace || $0.isNewline }.count
+    }
+
     private var checklistLines: [ChecklistItem] {
         let lines = bodyMd.components(separatedBy: "\n")
         var items: [ChecklistItem] = []
@@ -226,10 +230,10 @@ struct NoteDetailView: View {
 
     private func persistCurrentDraft() async {
         guard !isDeleted,
-              store.state.activeNotes.contains(where: { $0.id == note.id }) else {
+              let latest = store.state.activeNotes.first(where: { $0.id == note.id }) else {
             return
         }
-        var updated = note
+        var updated = latest
         updated.title = title
         updated.bodyMd = bodyMd
         updated.folderId = folderId

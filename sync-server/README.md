@@ -35,7 +35,7 @@ npm test
 
 ## API
 
-All responses include CORS headers (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET,POST,OPTIONS`, `Access-Control-Allow-Headers: Content-Type`).
+All responses include CORS headers (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET,POST,OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Last-Event-ID`).
 
 - **`GET /health`** -> `200 OK`
   ```json

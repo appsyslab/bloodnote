@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { ActiveView, Folder, Note, TodoItem, TodoList } from '../types/contract';
 import { formatRelativeTime } from '../utils/dates';
 
@@ -15,7 +16,8 @@ interface MiddlePaneProps {
   onSelectNote: (noteId: string) => void;
   onCreateNote: () => void;
   onSelectList: (listId: string) => void;
-  onCreateList: () => void;
+  onCreateList: (name: string) => void;
+  onDeleteList: (listId: string) => void;
   onOpenMobileMenu: () => void;
   mobileShow: boolean;
 }
@@ -51,55 +53,115 @@ export function MiddlePane({
   onCreateNote,
   onSelectList,
   onCreateList,
+  onDeleteList,
   onOpenMobileMenu,
   mobileShow,
 }: MiddlePaneProps) {
+  const [addingList, setAddingList] = useState(false);
+  const [listDraft, setListDraft] = useState('');
+
   if (activeView.kind === 'todos') {
     const liveLists = todoLists
       .filter((l) => !l.deleted)
       .sort((a, b) => a.sort_order - b.sort_order);
 
+    const submitList = () => {
+      const clean = listDraft.trim();
+      if (clean) onCreateList(clean);
+      setListDraft('');
+      setAddingList(false);
+    };
+
     return (
       <section className={`middle-pane ${mobileShow ? 'mobile-show' : ''}`}>
         <div className="middle-header">
           <div className="middle-title-wrap">
-            <button className="icon-btn mobile-menu-btn" onClick={onOpenMobileMenu}>
+            <button className="icon-btn mobile-menu-btn" onClick={onOpenMobileMenu} aria-label="Open menu">
               ☰
             </button>
             <span className="middle-title">Lists</span>
           </div>
-          <button className="icon-btn" onClick={onCreateList} title="New list" style={{ fontSize: 18 }}>
+          <button
+            className="icon-btn"
+            onClick={() => setAddingList(true)}
+            title="New list"
+            aria-label="New list"
+            style={{ fontSize: 18 }}
+          >
             +
           </button>
         </div>
 
         <div className="middle-scroll">
+          {addingList && (
+            <div style={{ padding: '2px 2px 8px' }}>
+              <input
+                autoFocus
+                className="form-input"
+                style={{ width: '100%', padding: '7px 10px', fontSize: 13 }}
+                placeholder="New list name…"
+                value={listDraft}
+                onChange={(e) => setListDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') submitList();
+                  if (e.key === 'Escape') {
+                    setAddingList(false);
+                    setListDraft('');
+                  }
+                }}
+                onBlur={submitList}
+                aria-label="New list name"
+              />
+            </div>
+          )}
           {liveLists.map((list) => {
             const items = todos.filter((t) => !t.deleted && t.list_id === list.id);
             const active = items.filter((t) => !t.done).length;
             const done = items.filter((t) => t.done).length;
             const isActive = selectedListId === list.id;
             return (
-              <button
-                key={list.id}
-                className={`todo-list-card ${isActive ? 'active' : ''}`}
-                onClick={() => onSelectList(list.id)}
-              >
-                <span className="todo-list-icon" style={{ background: list.color }}>
-                  {list.icon}
-                </span>
-                <div className="todo-list-meta">
-                  <div className="todo-list-name">{list.name}</div>
-                  <div className="todo-list-sub">
-                    {active} active{done > 0 ? ` · ${done} done` : ''}
+              <div key={list.id} className="todo-list-row">
+                <button
+                  className={`todo-list-card ${isActive ? 'active' : ''}`}
+                  onClick={() => onSelectList(list.id)}
+                >
+                  <span className="todo-list-icon" style={{ background: list.color }}>
+                    {list.icon}
+                  </span>
+                  <div className="todo-list-meta">
+                    <div className="todo-list-name">{list.name}</div>
+                    <div className="todo-list-sub">
+                      {active} active{done > 0 ? ` · ${done} done` : ''}
+                    </div>
                   </div>
-                </div>
-                <span className="nav-count" style={{ fontWeight: 600 }}>
-                  {active}
-                </span>
-              </button>
+                  <span className="nav-count" style={{ fontWeight: 600 }}>
+                    {active}
+                  </span>
+                </button>
+                <button
+                  className="icon-btn list-delete-btn"
+                  title={`Delete ${list.name}`}
+                  aria-label={`Delete list ${list.name}`}
+                  style={{ width: 22, height: 22, fontSize: 11, color: 'var(--danger)' }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteList(list.id);
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
             );
           })}
+          {liveLists.length === 0 && !addingList && (
+            <div className="empty-state" style={{ padding: '40px 18px' }}>
+              <div className="empty-state-icon">📋</div>
+              <div style={{ fontSize: 13 }}>No lists yet.</div>
+              <button className="secondary-btn" onClick={() => setAddingList(true)}>
+                + New List
+              </button>
+            </div>
+          )}
         </div>
       </section>
     );

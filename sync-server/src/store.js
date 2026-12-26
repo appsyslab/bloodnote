@@ -68,7 +68,12 @@ export class DeltaStore {
         if (!line) continue;
         try {
           const parsed = JSON.parse(line);
-          if (parsed && typeof parsed.seq === "number" && Number.isInteger(parsed.seq)) {
+          if (
+            parsed &&
+            typeof parsed.seq === "number" &&
+            Number.isInteger(parsed.seq) &&
+            parsed.seq >= 1
+          ) {
             deltas.push(parsed);
             if (parsed.seq > latestSeq) {
               latestSeq = parsed.seq;
@@ -76,6 +81,20 @@ export class DeltaStore {
           }
         } catch {
           // Skip malformed trailing/corrupted line so recovery remains resilient.
+        }
+      }
+
+      // If a crash left a partial/corrupt trailing line without a newline,
+      // insert a newline separator so the next append stays valid JSONL.
+      if (content.length > 0 && !content.endsWith("\n")) {
+        const fd = fs.openSync(filePath, "a");
+        try {
+          fs.writeSync(fd, "\n", undefined, "utf8");
+          if (this.fsync) {
+            fs.fsyncSync(fd);
+          }
+        } finally {
+          fs.closeSync(fd);
         }
       }
     }

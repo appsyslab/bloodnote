@@ -214,11 +214,11 @@ public final class SyncClient: SyncPort, Sendable {
 
                     var currentId: Int64 = seq
                     var currentData = ""
+                    var lineBuffer: [UInt8] = []
 
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { break }
+                    func handleLine(_ line: String) {
                         if line.hasPrefix(":") {
-                            continue // keepalive comment
+                            return // keepalive comment
                         } else if line.hasPrefix("id:") {
                             let val = line.dropFirst(3).trimmingCharacters(in: .whitespaces)
                             currentId = Int64(val) ?? currentId
@@ -240,6 +240,27 @@ public final class SyncClient: SyncPort, Sendable {
                                 }
                             }
                         }
+                    }
+
+                    // Parse raw bytes instead of `bytes.lines`, because Swift's AsyncLineSequence
+                    // skips empty lines and would never emit the blank-line SSE frame boundary.
+                    for try await byte in bytes {
+                        if Task.isCancelled { break }
+                        if byte == 0x0A { // '\n'
+                            if lineBuffer.last == 0x0D { // strip trailing '\r'
+                                lineBuffer.removeLast()
+                            }
+                            let line = String(decoding: lineBuffer, as: UTF8.self)
+                            lineBuffer.removeAll(keepingCapacity: true)
+                            handleLine(line)
+                        } else {
+                            lineBuffer.append(byte)
+                        }
+                    }
+                    if !lineBuffer.isEmpty {
+                        if lineBuffer.last == 0x0D { lineBuffer.removeLast() }
+                        handleLine(String(decoding: lineBuffer, as: UTF8.self))
+                        handleLine("") // flush trailing frame
                     }
                     continuation.finish()
                 } catch {

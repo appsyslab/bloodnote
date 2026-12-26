@@ -28,24 +28,39 @@ struct HabitsSummaryColumn: View {
             }
 
             Section("Active Habits") {
-                ForEach(store.state.activeHabits) { habit in
-                    let stats = store.habitStatsById[habit.id]
-                    HStack(spacing: 10) {
-                        Image(systemName: habit.icon)
-                            .foregroundStyle(AppTheme.namedColor(habit.color))
-                            .frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(habit.name)
-                                .font(.subheadline.weight(.medium))
-                            Text(habit.cadence.displayName)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if let streak = stats?.currentStreak, streak > 0 {
-                            Label("\(streak)", systemImage: "flame.fill")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.orange)
+                if store.state.activeHabits.isEmpty {
+                    Text("No active habits yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.state.activeHabits) { habit in
+                        let stats = store.habitStatsById[habit.id]
+                        let doneToday = store.isHabitCompleted(habit.id, on: today)
+                        HStack(spacing: 10) {
+                            Button {
+                                Task { await store.toggleHabit(habit.id, on: today) }
+                            } label: {
+                                Image(systemName: doneToday ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(doneToday ? AppTheme.namedColor(habit.color) : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(doneToday ? "Uncheck \(habit.name)" : "Check in \(habit.name)")
+                            Image(systemName: habit.icon)
+                                .foregroundStyle(AppTheme.namedColor(habit.color))
+                                .frame(width: 20)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(habit.name)
+                                    .font(.subheadline.weight(.medium))
+                                Text(habit.cadence.displayName)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let streak = stats?.currentStreak, streak > 0 {
+                                Label("\(streak)", systemImage: "flame.fill")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.orange)
+                            }
                         }
                     }
                 }
@@ -73,6 +88,20 @@ struct HabitsView: View {
         }
         .background(AppTheme.editorBackground)
         .navigationTitle("Daily Habits")
+        .overlay {
+            if store.state.activeHabits.isEmpty {
+                ContentUnavailableView {
+                    Label("No Habits Yet", systemImage: "flame")
+                } description: {
+                    Text("Track daily, weekday, or weekly routines with automatic streak calculation.")
+                } actions: {
+                    Button("Add Habit") {
+                        showAddSheet = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {

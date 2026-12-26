@@ -40,7 +40,9 @@ function lwwUpsert<T extends EntityMeta>(list: T[], incoming: T): { list: T[]; a
     return { list: [...list, incoming], applied: true };
   }
   const existing = list[idx];
-  if (compareHlc(incoming.hlc, existing.hlc) >= 0) {
+  const cmp = compareHlc(incoming.hlc, existing.hlc);
+  // Commutative tombstone-wins tie-breaker matching Blood core & Apple
+  if (cmp > 0 || (cmp === 0 && incoming.deleted && !existing.deleted)) {
     const next = list.slice();
     next[idx] = incoming;
     return { list: next, applied: true };
