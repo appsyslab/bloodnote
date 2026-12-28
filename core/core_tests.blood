@@ -159,6 +159,7 @@ test "crdt tombstone wins on equal hlc and newer hlc revives" {
         priority: "low"
         due_day: .None
         sort_order: 0
+        sort_key: .None
         updated_at: "2026-12-26T01:00:00Z"
         hlc: "2026-12-26T01:00:00Z#0001#dev-a"
         deleted: false
@@ -172,6 +173,7 @@ test "crdt tombstone wins on equal hlc and newer hlc revives" {
         priority: "low"
         due_day: .None
         sort_order: 0
+        sort_key: .None
         updated_at: "2026-12-26T01:00:00Z"
         hlc: "2026-12-26T01:00:00Z#0001#dev-a"
         deleted: true
@@ -185,6 +187,7 @@ test "crdt tombstone wins on equal hlc and newer hlc revives" {
         priority: "high"
         due_day: .None
         sort_order: 0
+        sort_key: .None
         updated_at: "2026-12-26T02:00:00Z"
         hlc: "2026-12-26T02:00:00Z#0002#dev-b"
         deleted: false
@@ -411,4 +414,58 @@ test "c_abi exports roundtrip and error codes" {
     let nm = companion_merge(state_bytes.view_of(), state_bytes.view_of(), mut out_buf.items.slice_mut(0, 16384))
     assert nm > 0
     assert out_buf[0] == 123 // '{' DispatchResponse envelope matching CONTRACT.md
+}
+
+test "canonical apple and web delta json merge directly via companion_merge" {
+    let base = seed_state("2026-12-26T01:00:00Z", "mac-1")
+    let canonical_delta = r#"{"hlc":"2026-12-26T05:00:00Z#0009#web-1","entries":[{"kind":"note","entity":{"id":"note-web-1","folder_id":"fld-work","title":"From Web","body_md":"Synced directly","tags":["wasm"],"pinned":true,"updated_at":"2026-12-26T05:00:00Z","hlc":"2026-12-26T05:00:00Z#0009#web-1","deleted":false}},{"kind":"todo","entity":{"id":"todo-web-1","list_id":"list-inbox","text":"No sort key omitted","done":false,"priority":"high","due_day":null,"sort_order":2,"updated_at":"2026-12-26T05:00:00Z","hlc":"2026-12-26T05:00:00Z#0010#web-1","deleted":false}}]}"#
+    let .Ok(merged) = merge_json(base, canonical_delta) else {
+        assert false
+        return
+    }
+    assert merged.notes.len() == 3
+    assert merged.todos.len() == 4
+    assert merged.clock == 10
+
+    let state_bytes = std.bytes.of_str(std.json.encode(base))
+    let delta_bytes = std.bytes.of_str(canonical_delta)
+    let out_buf: Vec<u8> = Vec.filled<u8>(32768, 0)
+    let n = companion_merge(state_bytes.view_of(), delta_bytes.view_of(), mut out_buf.items.slice_mut(0, 32768))
+    assert n > 0
+    assert out_buf[0] == 123
+}
+
+test "fractional indexing ordering invariants" {
+    let k0 = frac_between("", "")
+    assert k0 == "a0"
+    let k1 = frac_between(k0, "")
+    assert compare_str(k0, k1) < 0
+    let k_mid = frac_between("a0", "a1")
+    assert compare_str("a0", k_mid) < 0
+    assert compare_str(k_mid, "a1") < 0
+    let k_mid2 = frac_between("a0", k_mid)
+    assert compare_str("a0", k_mid2) < 0
+    assert compare_str(k_mid2, k_mid) < 0
+    let k_before = frac_between("", "a0")
+    assert compare_str(k_before, "a0") < 0
+}
+
+test "block level note merge and compaction marker" {
+    let base = "# Title\n\nParagraph A\n\n- [ ] Task 1"
+    let local = "# Title\n\nParagraph A (mac edit)\n\n- [ ] Task 1"
+    let remote = "# Title\n\nParagraph A\n\n- [x] Task 1"
+    let blocks = split_blocks(base)
+    assert blocks.len() == 3
+
+    let merged = merge_note_blocks(base, local, remote)
+    assert merged.contains("Paragraph A (mac edit)")
+    assert merged.contains("- [x] Task 1")
+    assert merged.contains("# Title")
+
+    assert !should_compact(499, 500)
+    assert should_compact(500, 500)
+    let s = seed_state("2026-12-26T01:00:00Z", "dev-a")
+    let marker = make_compaction_marker(s, "2026-12-26T01:00:00Z#0001#dev-a", 12)
+    assert marker.base_clock == 1
+    assert marker.retained_ops == 12
 }

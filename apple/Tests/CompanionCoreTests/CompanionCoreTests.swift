@@ -170,4 +170,52 @@ final class CompanionCoreTests: XCTestCase {
         await store.createNote()
         XCTAssertEqual(store.selectedNote?.tags, ["focus"])
     }
+
+    func testFractionalIndexBetweenMaintainsStrictOrdering() {
+        let first = FractionalIndex.between(nil, nil)
+        XCTAssertEqual(first, "a0")
+
+        let second = FractionalIndex.between(first, nil)
+        XCTAssertLessThan(first, second)
+
+        let mid = FractionalIndex.between(first, second)
+        XCTAssertLessThan(first, mid)
+        XCTAssertLessThan(mid, second)
+
+        let mid2 = FractionalIndex.between(first, mid)
+        XCTAssertLessThan(first, mid2)
+        XCTAssertLessThan(mid2, mid)
+
+        let seq = FractionalIndex.sequence(count: 10)
+        XCTAssertEqual(seq.count, 10)
+        for i in 0..<(seq.count - 1) {
+            XCTAssertLessThan(seq[i], seq[i + 1])
+        }
+    }
+
+    @MainActor
+    func testStoreReorderTodoUsesFractionalIndex() async {
+        let store = CompanionStore(engine: engine, storage: nil, deviceId: "qa-mac")
+        await store.createTodoList(name: "Order")
+        guard let listId = store.selectedTodoListId else { return XCTFail("Missing list") }
+
+        await store.addTodo(listId: listId, text: "A")
+        await store.addTodo(listId: listId, text: "B")
+        await store.addTodo(listId: listId, text: "C")
+
+        let items = store.todos(inList: listId)
+        XCTAssertEqual(items.count, 3)
+
+        // Assign explicit fractional keys and move C between A and B.
+        var a = items[0]; a.sortKey = "a0"
+        var b = items[1]; b.sortKey = "a1"
+        var c = items[2]; c.sortKey = "a2"
+        await store.updateTodo(a)
+        await store.updateTodo(b)
+        await store.updateTodo(c)
+
+        await store.reorderTodo(id: c.id, after: "a0", before: "a1")
+        let reordered = store.todos(inList: listId)
+        XCTAssertEqual(reordered.map(\.text), ["A", "C", "B"])
+    }
 }

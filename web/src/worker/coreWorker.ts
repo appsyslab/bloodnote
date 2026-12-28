@@ -247,9 +247,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           );
           if (out) {
             const parsed = JSON.parse(out) as CoreResponse;
-            // Only accept Wasm merge if it returned a valid envelope with applied delta
-            // (Web's { kind, entity } delta shape may not be parsed by Blood's { entity, payload } delta parser).
-            if (parsed && parsed.ok && parsed.state && parsed.delta && parsed.delta.entries.length > 0) {
+            if (parsed && parsed.ok && parsed.state) {
               res = parsed;
             }
           }

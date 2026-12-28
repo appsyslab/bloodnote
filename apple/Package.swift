@@ -1,6 +1,33 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
+let useBloodCore = Context.environment["BLOOD_CORE"] == "1"
+let coreDistPath = "\(Context.packageDirectory)/../core/dist"
+
+var companionCoreDeps: [Target.Dependency] = []
+var companionCoreSwiftSettings: [SwiftSetting] = [
+    .enableExperimentalFeature("StrictConcurrency")
+]
+var companionCoreLinkerSettings: [LinkerSetting] = []
+var extraTargets: [Target] = []
+
+if useBloodCore {
+    extraTargets.append(
+        .systemLibrary(
+            name: "CCompanionCore",
+            path: "Sources/CCompanionCore"
+        )
+    )
+    companionCoreDeps.append("CCompanionCore")
+    companionCoreSwiftSettings.append(.define("WITH_BLOOD_CORE"))
+    companionCoreLinkerSettings.append(
+        .unsafeFlags([
+            "-L", coreDistPath,
+            "-lcompanion_core"
+        ])
+    )
+}
+
 let package = Package(
     name: "BloodnoteApple",
     platforms: [
@@ -13,20 +40,19 @@ let package = Package(
         .library(name: "CompanionSync", targets: ["CompanionSync"]),
         .executable(name: "BloodnoteApp", targets: ["BloodnoteApp"])
     ],
-    targets: [
+    targets: extraTargets + [
         // Pure Swift domain models, @Observable CompanionStore, and C-ABI wrapper
         // with a 1:1 CONTRACT.md pure-Swift fallback engine.
-        // To link the compiled Blood static library once built:
-        //   swift build -Xswiftc -DWITH_BLOOD_CORE -Xlinker ../core/dist/libcompanion_core.a
-        //   (see README.md for CCompanionCore modulemap / .xcframework setup)
+        // To link the compiled Blood static library:
+        //   BLOOD_CORE=1 swift build --disable-sandbox
+        //   BLOOD_CORE=1 swift test --disable-sandbox
         .target(
             name: "CompanionCore",
-            dependencies: [],
-            swiftSettings: [
-                .enableExperimentalFeature("StrictConcurrency")
-            ]
+            dependencies: companionCoreDeps,
+            swiftSettings: companionCoreSwiftSettings,
+            linkerSettings: companionCoreLinkerSettings
         ),
-        // Native SQLite3 WAL-mode StoragePort adapter (zero external dependencies).
+        // Native SQLite3 WAL-mode + FTS5 StoragePort adapter (zero external dependencies).
         .target(
             name: "CompanionPersistence",
             dependencies: ["CompanionCore"],

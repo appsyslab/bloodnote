@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { compareSortKeys } from '../core/fractionalIndex';
 import { TodoItem, TodoList, TodoPriority } from '../types/contract';
 import { formatShortDueDate } from '../utils/dates';
 
@@ -48,7 +49,7 @@ export function TodosView({
 
   const listItems = todos
     .filter((t) => !t.deleted && t.list_id === list.id)
-    .sort((a, b) => a.sort_order - b.sort_order);
+    .sort(compareSortKeys);
 
   const visibleItems = listItems.filter((t) => {
     if (filter === 'active') return !t.done;

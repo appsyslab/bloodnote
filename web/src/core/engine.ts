@@ -20,6 +20,7 @@ import {
 } from '../types/contract';
 import { addDays, getLastNDays, isWeekday, toDayKey } from '../utils/dates';
 import { compareHlc, extractCounterFromHlc, nextHlc } from './hlc';
+import { compareSortKeys, fracBetween } from './fractionalIndex';
 import { buildSeedWorkspace } from './seed';
 
 export function emptyState(): WorkspaceState {
@@ -431,12 +432,20 @@ export function dispatchCommand(stateIn: WorkspaceState, cmd: CommandEnvelope): 
     }
     case 'todo_list.upsert': {
       const existing = state.todo_lists.find((l) => l.id === String(payload.id));
+      const lastKey = state.todo_lists
+        .filter((l) => !l.deleted && l.id !== String(payload.id))
+        .sort(compareSortKeys)
+        .slice(-1)[0]?.sort_key;
       const entity: TodoList = {
         id: String(payload.id),
         name: String(payload.name ?? existing?.name ?? 'New List'),
         icon: String(payload.icon ?? existing?.icon ?? '📝'),
         color: String(payload.color ?? existing?.color ?? '#D4962A'),
         sort_order: Number(payload.sort_order ?? existing?.sort_order ?? state.todo_lists.length * 10 + 10),
+        sort_key:
+          typeof payload.sort_key === 'string' && payload.sort_key.length > 0
+            ? payload.sort_key
+            : existing?.sort_key || fracBetween(lastKey, null),
         updated_at: nowIso,
         hlc,
         deleted: Boolean(payload.deleted ?? false),
@@ -456,9 +465,14 @@ export function dispatchCommand(stateIn: WorkspaceState, cmd: CommandEnvelope): 
     }
     case 'todo.upsert': {
       const existing = state.todos.find((t) => t.id === String(payload.id));
+      const listId = String(payload.list_id ?? existing?.list_id ?? state.todo_lists[0]?.id ?? 'lst_inbox');
+      const lastKey = state.todos
+        .filter((t) => !t.deleted && t.list_id === listId && t.id !== String(payload.id))
+        .sort(compareSortKeys)
+        .slice(-1)[0]?.sort_key;
       const entity: TodoItem = {
         id: String(payload.id),
-        list_id: String(payload.list_id ?? existing?.list_id ?? state.todo_lists[0]?.id ?? 'lst_inbox'),
+        list_id: listId,
         text: String(payload.text ?? existing?.text ?? ''),
         done: payload.done === undefined ? Boolean(existing?.done ?? false) : Boolean(payload.done),
         priority: (payload.priority ?? existing?.priority ?? 'none') as TodoItem['priority'],
@@ -467,6 +481,10 @@ export function dispatchCommand(stateIn: WorkspaceState, cmd: CommandEnvelope): 
             ? (existing?.due_day ?? null)
             : (payload.due_day as string | null),
         sort_order: Number(payload.sort_order ?? existing?.sort_order ?? state.todos.length * 10 + 10),
+        sort_key:
+          typeof payload.sort_key === 'string' && payload.sort_key.length > 0
+            ? payload.sort_key
+            : existing?.sort_key || fracBetween(lastKey, null),
         updated_at: nowIso,
         hlc,
         deleted: Boolean(payload.deleted ?? false),

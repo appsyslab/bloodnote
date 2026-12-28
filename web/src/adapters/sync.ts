@@ -4,9 +4,12 @@
 
 import {
   EncryptedDeltaEnvelope,
+  EncryptedSnapshotEnvelope,
   RemoteDeltaRecord,
+  RemoteSnapshotRecord,
   SyncDelta,
   SyncStatus,
+  WorkspaceState,
 } from '../types/contract';
 import { decryptPayload, encryptPayload } from './crypto';
 
@@ -127,6 +130,67 @@ export class SyncAdapter {
       return { ok: true, seq: data.seq };
     } catch {
       return { ok: false };
+    }
+  }
+
+  async pushSnapshot(
+    baseSeq: number,
+    hlc: string,
+    state: WorkspaceState
+  ): Promise<{ ok: boolean; base_seq?: number }> {
+    try {
+      const { ciphertext, nonce } = await encryptPayload(
+        JSON.stringify(state),
+        this.opts.spaceId,
+        this.opts.passphrase
+      );
+      const body: EncryptedSnapshotEnvelope = {
+        device_id: this.opts.deviceId,
+        base_seq: baseSeq,
+        hlc,
+        ciphertext,
+        nonce,
+        version: 1,
+      };
+      const url = `${this.opts.baseUrl}/v1/spaces/${encodeURIComponent(
+        this.opts.spaceId
+      )}/snapshot`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) return { ok: false };
+      const data = (await res.json()) as { ok: boolean; base_seq: number };
+      return { ok: data.ok, base_seq: data.base_seq };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async pullSnapshot(): Promise<{ state: WorkspaceState; baseSeq: number; hlc: string } | null> {
+    try {
+      const url = `${this.opts.baseUrl}/v1/spaces/${encodeURIComponent(
+        this.opts.spaceId
+      )}/snapshot`;
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        ok: boolean;
+        snapshot: RemoteSnapshotRecord | null;
+      };
+      if (!data.ok || !data.snapshot) return null;
+      const json = await decryptPayload(
+        data.snapshot.ciphertext,
+        data.snapshot.nonce,
+        this.opts.spaceId,
+        this.opts.passphrase
+      );
+      const parsed = JSON.parse(json) as WorkspaceState;
+      if (!parsed || !Array.isArray(parsed.notes)) return null;
+      return { state: parsed, baseSeq: data.snapshot.base_seq, hlc: data.snapshot.hlc };
+    } catch {
+      return null;
     }
   }
 

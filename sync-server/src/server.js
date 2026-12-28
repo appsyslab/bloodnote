@@ -129,6 +129,35 @@ function validateDeltaPayload(body) {
 }
 
 /**
+ * Validate incoming compacted snapshot payload per habits_sync.md Section 4.
+ * @param {any} body
+ * @returns {{ ok: true, value: { device_id: string, base_seq: number, hlc: string, ciphertext: string, nonce: string, version: number } } | { ok: false, error: string }}
+ */
+function validateSnapshotPayload(body) {
+  const base = validateDeltaPayload(body);
+  if (!base.ok) {
+    return base;
+  }
+
+  if (
+    typeof body.base_seq !== "number" ||
+    !Number.isFinite(body.base_seq) ||
+    !Number.isSafeInteger(body.base_seq) ||
+    body.base_seq < 0
+  ) {
+    return { ok: false, error: "base_seq must be a non-negative integer" };
+  }
+
+  return {
+    ok: true,
+    value: {
+      ...base.value,
+      base_seq: body.base_seq,
+    },
+  };
+}
+
+/**
  * Parse a non-negative integer `since` parameter.
  * @param {string | null | undefined} raw
  * @returns {{ ok: true, provided: boolean, value: number } | { ok: false, error: string }}
@@ -212,7 +241,7 @@ export function createSyncServer(options = {}) {
       return;
     }
 
-    const match = pathname.match(/^\/v1\/spaces\/([^/]+)\/(deltas|events)$/);
+    const match = pathname.match(/^\/v1\/spaces\/([^/]+)\/(deltas|events|snapshot)$/);
     if (!match) {
       sendJson(res, 404, { ok: false, error: "not_found" });
       return;
@@ -345,6 +374,45 @@ export function createSyncServer(options = {}) {
 
       req.on("close", cleanup);
       res.on("close", cleanup);
+      return;
+    }
+
+    if (resource === "snapshot") {
+      if (method === "POST") {
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          const extra =
+            parsed.status === 413 ? { Connection: "close" } : undefined;
+          sendJson(res, parsed.status, { ok: false, error: parsed.error }, extra);
+          return;
+        }
+        const validated = validateSnapshotPayload(parsed.data);
+        if (!validated.ok) {
+          sendJson(res, 400, { ok: false, error: validated.error });
+          return;
+        }
+
+        const stored = store.saveSnapshot(spaceId, validated.value);
+        sendJson(res, 201, {
+          ok: true,
+          space_id: stored.space_id,
+          base_seq: stored.base_seq,
+          received_at: stored.received_at,
+        });
+        return;
+      }
+
+      if (method === "GET") {
+        const snapshot = store.getSnapshot(spaceId);
+        sendJson(res, 200, {
+          ok: true,
+          space_id: spaceId,
+          snapshot,
+        });
+        return;
+      }
+
+      sendJson(res, 405, { ok: false, error: "method_not_allowed" });
       return;
     }
 

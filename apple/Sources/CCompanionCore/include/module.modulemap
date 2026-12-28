@@ -1,0 +1,4 @@
+module CCompanionCore {
+    header "companion_core.h"
+    export *
+}

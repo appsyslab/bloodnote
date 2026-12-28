@@ -508,3 +508,108 @@ test("graceful close terminates active SSE streams cleanly", async () => {
   assert.equal(done, true);
   controller.abort();
 });
+
+test("snapshot endpoints support GET null, atomic POST overwrite, validation, CORS, and restart durability", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodnote-snap-"));
+  try {
+    const srv1 = await startTempServer({ dataDir, maxBodyBytes: 512 });
+    try {
+      // Missing snapshot returns null
+      let res = await fetch(`${srv1.baseUrl}/v1/spaces/snap/snapshot`);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("access-control-allow-origin"), "*");
+      assert.deepEqual(await res.json(), {
+        ok: true,
+        space_id: "snap",
+        snapshot: null,
+      });
+
+      // OPTIONS preflight
+      res = await fetch(`${srv1.baseUrl}/v1/spaces/snap/snapshot`, {
+        method: "OPTIONS",
+      });
+      assert.equal(res.status, 204);
+      assert.equal(res.headers.get("access-control-allow-origin"), "*");
+
+      // Reject invalid base_seq values
+      for (const badSeq of [-1, 1.5, "10", null, undefined]) {
+        res = await fetch(`${srv1.baseUrl}/v1/spaces/snap/snapshot`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            sampleDelta({ base_seq: badSeq, ciphertext: "snap-bad" })
+          ),
+        });
+        assert.equal(res.status, 400);
+      }
+
+      // Reject unsupported method & oversized payload
+      res = await fetch(`${srv1.baseUrl}/v1/spaces/snap/snapshot`, {
+        method: "DELETE",
+      });
+      assert.equal(res.status, 405);
+
+      res = await fetch(`${srv1.baseUrl}/v1/spaces/snap/snapshot`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          sampleDelta({ base_seq: 1, ciphertext: "x".repeat(600) })
+        ),
+      });
+      assert.equal(res.status, 413);
+
+      // Save initial snapshot (base_seq: 0 is valid)
+      res = await fetch(`${srv1.baseUrl}/v1/spaces/snap/snapshot`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          sampleDelta({ base_seq: 0, ciphertext: "snap-v1" })
+        ),
+      });
+      assert.equal(res.status, 201);
+      const r1 = await res.json();
+      assert.equal(r1.ok, true);
+      assert.equal(r1.space_id, "snap");
+      assert.equal(r1.base_seq, 0);
+      assert.ok(typeof r1.received_at === "string" && r1.received_at.length > 0);
+
+      // Overwrite with newer compacted snapshot
+      res = await fetch(`${srv1.baseUrl}/v1/spaces/snap/snapshot`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          sampleDelta({ base_seq: 42, ciphertext: "snap-v2" })
+        ),
+      });
+      assert.equal(res.status, 201);
+      assert.equal((await res.json()).base_seq, 42);
+    } finally {
+      await srv1.stop();
+    }
+
+    // Confirm durable across restart and no leftover .tmp files
+    const files = fs.readdirSync(dataDir);
+    assert.ok(files.includes("snap.snapshot.json"));
+    assert.equal(
+      files.some((f) => f.endsWith(".tmp")),
+      false
+    );
+
+    const srv2 = await startTempServer({ dataDir });
+    try {
+      const res = await fetch(`${srv2.baseUrl}/v1/spaces/snap/snapshot`);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.space_id, "snap");
+      assert.equal(body.snapshot.base_seq, 42);
+      assert.equal(body.snapshot.ciphertext, "snap-v2");
+      assert.equal(body.snapshot.device_id, "web-01");
+      assert.equal(body.snapshot.version, 1);
+    } finally {
+      await srv2.stop();
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

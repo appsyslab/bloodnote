@@ -140,6 +140,7 @@ public struct BloodCABICompanionEngine: CompanionCoreEngine {
         initialCapacity: Int,
         _ invoke: (UnsafeMutablePointer<UInt8>, Int) -> Int32
     ) throws -> Data {
+        _ = blood_thread_enter()
         var capacity = initialCapacity
         for _ in 0..<5 {
             var buffer = [UInt8](repeating: 0, count: capacity)

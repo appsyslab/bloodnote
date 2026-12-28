@@ -9,6 +9,7 @@ import { Sidebar } from './components/Sidebar';
 import { StatusFooter } from './components/StatusFooter';
 import { TodosView } from './components/TodosView';
 import { emptyState } from './core/engine';
+import { fracBetween } from './core/fractionalIndex';
 import {
   ActiveView,
   CommandType,
@@ -157,16 +158,56 @@ export default function App() {
         setHabitStats(res.habit_stats);
         await storage.saveSnapshot(spaceId, res.state);
 
-        if (shouldSync && res.delta) {
-          const sync = syncRef.current;
-          if (sync && sync.status === 'synced') {
-            setSyncStatus('syncing');
-            const pushed = await sync.pushDelta(res.delta);
-            if (pushed.ok) {
-              if (typeof pushed.seq === 'number') {
-                await storage.saveCursor(spaceId, pushed.seq);
+        if (res.delta) {
+          // Append each mutation to the durable operations log (habits_sync.md)
+          const opIds: string[] = [];
+          for (const entry of res.delta.entries) {
+            const opId = `${entry.kind}:${entry.entity.id}:${entry.entity.hlc}`;
+            opIds.push(opId);
+            await storage.appendOperation({
+              op_id: opId,
+              space_id: spaceId,
+              entity_type: entry.kind,
+              entity_id: entry.entity.id,
+              hlc_timestamp: entry.entity.hlc,
+              device_id: deviceId,
+              payload_blob: JSON.stringify(entry),
+              is_synced: 0,
+            });
+          }
+
+          if (shouldSync) {
+            const sync = syncRef.current;
+            if (sync && sync.status === 'synced') {
+              setSyncStatus('syncing');
+              const pushed = await sync.pushDelta(res.delta);
+              if (pushed.ok) {
+                await storage.markOperationsSynced(opIds);
+                const cursorSeq = typeof pushed.seq === 'number' ? pushed.seq : 0;
+                if (cursorSeq > 0) {
+                  await storage.saveCursor(spaceId, cursorSeq);
+                }
+                const pruned = await storage.compactOperations(
+                  spaceId,
+                  res.state,
+                  res.delta.hlc,
+                  cursorSeq
+                );
+                if (pruned > 0) {
+                  void sync.pushSnapshot(cursorSeq, res.delta.hlc, res.state);
+                }
+                setSyncStatus('synced');
+              } else {
+                await storage.enqueueDelta({
+                  id: uid('q'),
+                  spaceId,
+                  delta: res.delta,
+                  createdAt: cmd.now_iso,
+                });
+                const q = await storage.loadPendingDeltas(spaceId);
+                setPendingCount(q.length);
+                setSyncStatus('offline');
               }
-              setSyncStatus('synced');
             } else {
               await storage.enqueueDelta({
                 id: uid('q'),
@@ -176,17 +217,7 @@ export default function App() {
               });
               const q = await storage.loadPendingDeltas(spaceId);
               setPendingCount(q.length);
-              setSyncStatus('offline');
             }
-          } else {
-            await storage.enqueueDelta({
-              id: uid('q'),
-              spaceId,
-              delta: res.delta,
-              createdAt: cmd.now_iso,
-            });
-            const q = await storage.loadPendingDeltas(spaceId);
-            setPendingCount(q.length);
           }
         }
         return res;
@@ -558,11 +589,30 @@ export default function App() {
   const handleReorderTodo = useCallback(
     async (item: TodoItem, direction: 'up' | 'down', siblings: TodoItem[]) => {
       const idx = siblings.findIndex((s) => s.id === item.id);
-      const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
-      if (idx < 0 || swapIdx < 0 || swapIdx >= siblings.length) return;
-      const other = siblings[swapIdx];
-      await dispatch('todo.upsert', { id: item.id, sort_order: other.sort_order });
-      await dispatch('todo.upsert', { id: other.id, sort_order: item.sort_order });
+      if (idx < 0) return;
+
+      // Single-row fractional index reorder (habits_sync.md)
+      let prevKey: string | null = null;
+      let nextKey: string | null = null;
+      if (direction === 'up') {
+        if (idx === 0) return;
+        prevKey = idx >= 2 ? siblings[idx - 2].sort_key ?? null : null;
+        nextKey = siblings[idx - 1].sort_key ?? null;
+      } else {
+        if (idx >= siblings.length - 1) return;
+        prevKey = siblings[idx + 1].sort_key ?? null;
+        nextKey = idx + 2 < siblings.length ? siblings[idx + 2].sort_key ?? null : null;
+      }
+
+      const newKey = fracBetween(prevKey, nextKey);
+      const targetOrder =
+        direction === 'up' ? siblings[idx - 1].sort_order - 1 : siblings[idx + 1].sort_order + 1;
+
+      await dispatch('todo.upsert', {
+        id: item.id,
+        sort_key: newKey,
+        sort_order: targetOrder,
+      });
     },
     [dispatch]
   );

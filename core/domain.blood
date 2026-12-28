@@ -58,6 +58,8 @@ pub struct TodoList {
     pub icon: str
     pub color: str
     pub sort_order: i64
+    @std.Json(omit_empty)
+    pub sort_key: Option<str>
     pub updated_at: str
     pub hlc: str
     pub deleted: bool
@@ -72,6 +74,8 @@ pub struct TodoItem {
     pub priority: str
     pub due_day: Option<str>
     pub sort_order: i64
+    @std.Json(omit_empty)
+    pub sort_key: Option<str>
     pub updated_at: str
     pub hlc: str
     pub deleted: bool
@@ -728,13 +732,13 @@ pub fn seed_state(now_iso: str, device_id: str) -> AppState {
             HabitLog { id: "log-write-$today", habit_id: "hab-write", day_key: today.clone(), count: 1, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
         ]
         todo_lists: [
-            TodoList { id: "list-inbox", name: "Inbox", icon: "checklist", color: "#6366F1", sort_order: 0, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
-            TodoList { id: "list-groceries", name: "Groceries", icon: "cart", color: "#10B981", sort_order: 1, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            TodoList { id: "list-inbox", name: "Inbox", icon: "checklist", color: "#6366F1", sort_order: 0, sort_key: .Some("a0"), updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            TodoList { id: "list-groceries", name: "Groceries", icon: "cart", color: "#10B981", sort_order: 1, sort_key: .Some("a1"), updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
         ]
         todos: [
-            TodoItem { id: "todo-1", list_id: "list-inbox", text: "Review Bloodnote architecture", done: true, priority: "high", due_day: .Some(today.clone()), sort_order: 0, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
-            TodoItem { id: "todo-2", list_id: "list-inbox", text: "Test offline CRDT convergence", done: false, priority: "medium", due_day: .Some(today.clone()), sort_order: 1, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
-            TodoItem { id: "todo-3", list_id: "list-groceries", text: "Coffee beans & oat milk", done: false, priority: "low", due_day: .None, sort_order: 0, updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            TodoItem { id: "todo-1", list_id: "list-inbox", text: "Review Bloodnote architecture", done: true, priority: "high", due_day: .Some(today.clone()), sort_order: 0, sort_key: .Some("a0"), updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            TodoItem { id: "todo-2", list_id: "list-inbox", text: "Test offline CRDT convergence", done: false, priority: "medium", due_day: .Some(today.clone()), sort_order: 1, sort_key: .Some("a1"), updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
+            TodoItem { id: "todo-3", list_id: "list-groceries", text: "Coffee beans & oat milk", done: false, priority: "low", due_day: .None, sort_order: 0, sort_key: .Some("a0"), updated_at: now_iso.clone(), hlc: h1.clone(), deleted: false }
         ]
         clock: 1
     }
@@ -791,6 +795,8 @@ pub struct TodoListUpsertPayload {
     pub icon: str
     pub color: str
     pub sort_order: i64
+    @std.Json(omit_empty)
+    pub sort_key: Option<str>
 }
 
 @derive(std.Json)
@@ -802,6 +808,154 @@ pub struct TodoUpsertPayload {
     pub priority: str
     pub due_day: Option<str>
     pub sort_order: i64
+    @std.Json(omit_empty)
+    pub sort_key: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// Fractional indexing (base-62 lexicographic keys: 0-9, A-Z, a-z)
+// ---------------------------------------------------------------------------
+
+priv const FRAC_ALPHA: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+priv fn frac_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        (b - 48).to_i64()
+    } else if b >= 65 && b <= 90 {
+        (b - 65).to_i64() + 10
+    } else if b >= 97 && b <= 122 {
+        (b - 97).to_i64() + 36
+    } else {
+        0
+    }
+}
+
+priv fn frac_char(idx: i64) -> u8 {
+    let clamped = if idx < 0 { 0 } else if idx >= 62 { 61 } else { idx }
+    FRAC_ALPHA.byte(clamped.to_u64())
+}
+
+/// Returns a base-62 key strictly between `a` and `b` in ASCII/UTF-8 order.
+/// Empty strings act as unbounded lower (`a == ""`) or upper (`b == ""`) bounds.
+pub fn frac_between(a: str, b: str) -> str {
+    if a.is_empty() && b.is_empty() {
+        return "a0"
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop (pos: u64 = i) {
+        let da: i64 = if pos < a.len() { frac_digit(a.byte(pos)) } else { 0 }
+        let db: i64 = if b.is_empty() {
+            62
+        } else if pos < b.len() {
+            frac_digit(b.byte(pos))
+        } else {
+            62
+        }
+        if da == db {
+            out.push_byte(frac_char(da))
+            continue(pos + 1)
+        }
+        if db - da > 1 {
+            let mid = (da + db) / 2
+            out.push_byte(frac_char(mid))
+            break
+        }
+        // Adjacent digits: keep `da` and subdivide against upper bound 62
+        out.push_byte(frac_char(da))
+        if b.is_empty() || pos + 1 >= b.len() {
+            out.push_byte(frac_char(31)) // 'V'
+            break
+        }
+        continue(pos + 1)
+    }
+    out.to_str() ?? "a0"
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic block-level note merge & snapshot compaction
+// ---------------------------------------------------------------------------
+
+/// Splits a Markdown note into ordered non-empty blocks separated by blank lines.
+pub fn split_blocks(body_md: str) -> Vec<str> {
+    let blocks: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for line in body_md.lines() {
+        if line.trim().is_empty() {
+            if !cur.is_empty() {
+                blocks.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else {
+            if !cur.is_empty() {
+                cur.push_byte(10) // '\n'
+            }
+            cur.push_str(line)
+        }
+    }
+    if !cur.is_empty() {
+        blocks.push(cur.to_str() ?? "")
+    }
+    blocks
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic 3-way block merge for Markdown notes.
+/// Concurrent edits to separate blocks both survive; identical blocks deduplicate.
+pub fn merge_note_blocks(base_md: str, local_md: str, remote_md: str) -> str {
+    if local_md == remote_md {
+        return local_md.clone()
+    }
+    if local_md == base_md {
+        return remote_md.clone()
+    }
+    if remote_md == base_md {
+        return local_md.clone()
+    }
+    let base_blocks = split_blocks(base_md)
+    let local_blocks = split_blocks(local_md)
+    let remote_blocks = split_blocks(remote_md)
+    let merged: Vec<str> = []
+    for lb in local_blocks {
+        let deleted_by_remote = vec_contains_str(base_blocks.view_of(), lb) && !vec_contains_str(remote_blocks.view_of(), lb)
+        if !deleted_by_remote && !vec_contains_str(merged.view_of(), lb) {
+            merged.push(lb.clone())
+        }
+    }
+    for rb in remote_blocks {
+        let deleted_by_local = vec_contains_str(base_blocks.view_of(), rb) && !vec_contains_str(local_blocks.view_of(), rb)
+        if !deleted_by_local && !vec_contains_str(merged.view_of(), rb) {
+            merged.push(rb.clone())
+        }
+    }
+    std.text.join(merged, "\n\n")
+}
+
+@derive(std.Json, Eq)
+pub struct CompactionMarker {
+    pub base_clock: u64
+    pub compacted_at_hlc: str
+    pub retained_ops: u64
+}
+
+pub fn should_compact(op_count: u64, threshold: u64) -> bool {
+    threshold > 0 && op_count >= threshold
+}
+
+pub fn make_compaction_marker(state: AppState, hlc: str, retained_ops: u64) -> CompactionMarker {
+    CompactionMarker {
+        base_clock: state.clock
+        compacted_at_hlc: hlc.clone()
+        retained_ops
+    }
 }
 
 priv fn err_response(state: AppState, msg: str) -> DispatchResponse {
@@ -1163,7 +1317,7 @@ pub fn dispatch_command(state_in: AppState, cmd_json: str) -> DispatchResponse {
         let .Ok(p) = try std.json.decode<TodoListUpsertPayload>(payload) else {
             return err_response(state, "invalid todo_list.upsert payload")
         }
-        let item = TodoList { id: p.id, name: p.name, icon: p.icon, color: p.color, sort_order: p.sort_order, updated_at: now_iso, hlc: hlc.clone(), deleted: false }
+        let item = TodoList { id: p.id, name: p.name, icon: p.icon, color: p.color, sort_order: p.sort_order, sort_key: p.sort_key, updated_at: now_iso, hlc: hlc.clone(), deleted: false }
         entries.push(upsert_todo_list_in(mut state, move item))
     } else if cmd_type == "todo_list.delete" {
         let .Ok(p) = try std.json.decode<IdPayload>(payload) else {
@@ -1196,6 +1350,7 @@ pub fn dispatch_command(state_in: AppState, cmd_json: str) -> DispatchResponse {
             priority: p.priority
             due_day: p.due_day
             sort_order: p.sort_order
+            sort_key: p.sort_key
             updated_at: now_iso
             hlc: hlc.clone()
             deleted: false

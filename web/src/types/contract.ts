@@ -43,6 +43,7 @@ export interface TodoList extends EntityMeta {
   icon: string;
   color: string;
   sort_order: number;
+  sort_key?: string;
 }
 
 export type TodoPriority = 'none' | 'low' | 'medium' | 'high';
@@ -54,6 +55,7 @@ export interface TodoItem extends EntityMeta {
   priority: TodoPriority;
   due_day: string | null; // YYYY-MM-DD
   sort_order: number;
+  sort_key?: string;
 }
 
 export interface HabitStats {
@@ -145,6 +147,20 @@ export interface EncryptedDeltaEnvelope {
 
 export interface RemoteDeltaRecord extends EncryptedDeltaEnvelope {
   seq: number;
+  space_id: string;
+  received_at: string;
+}
+
+export interface EncryptedSnapshotEnvelope {
+  device_id: string;
+  base_seq: number;
+  hlc: string;
+  ciphertext: string; // base64
+  nonce: string; // base64
+  version: 1;
+}
+
+export interface RemoteSnapshotRecord extends EncryptedSnapshotEnvelope {
   space_id: string;
   received_at: string;
 }

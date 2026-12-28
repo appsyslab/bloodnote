@@ -68,6 +68,28 @@ All responses include CORS headers (`Access-Control-Allow-Origin: *`, `Access-Co
     data: {"seq":1,"space_id":"demo",...}
     ```
   - Emits periodic `: keepalive` comments and sets `X-Accel-Buffering: no`.
+- **`POST /v1/spaces/:spaceId/snapshot`** -> `201 Created`
+  - Persists the latest compacted encrypted snapshot atomically per space (`./data/<spaceId>.snapshot.json`, temp file + `fsync` + rename).
+  - Request body:
+    ```json
+    {
+      "device_id": "web-01",
+      "base_seq": 42,
+      "hlc": "2026-12-26T06:00:00Z#0042#web-01",
+      "ciphertext": "<base64>",
+      "nonce": "<base64>",
+      "version": 1
+    }
+    ```
+  - Response:
+    ```json
+    { "ok": true, "space_id": "demo", "base_seq": 42, "received_at": "2026-12-26T06:00:00.123Z" }
+    ```
+- **`GET /v1/spaces/:spaceId/snapshot`** -> `200 OK`
+  - Returns the latest compacted snapshot, or `null` when none exists yet:
+    ```json
+    { "ok": true, "space_id": "demo", "snapshot": { ... } | null }
+    ```
 
 ## Deploying Behind TLS
 

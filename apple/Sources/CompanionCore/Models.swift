@@ -327,6 +327,7 @@ public struct TodoList: CRDTEntity {
     public var icon: String
     public var color: String
     public var sortOrder: Int
+    public var sortKey: String?
     public var updatedAt: String
     public var hlc: String
     public var deleted: Bool
@@ -334,6 +335,7 @@ public struct TodoList: CRDTEntity {
     enum CodingKeys: String, CodingKey {
         case id, name, icon, color
         case sortOrder = "sort_order"
+        case sortKey = "sort_key"
         case updatedAt = "updated_at"
         case hlc, deleted
     }
@@ -344,6 +346,7 @@ public struct TodoList: CRDTEntity {
         icon: String = "checklist",
         color: String = "blue",
         sortOrder: Int = 0,
+        sortKey: String? = nil,
         updatedAt: String = DateKeys.isoUTC(),
         hlc: String = "",
         deleted: Bool = false
@@ -353,6 +356,7 @@ public struct TodoList: CRDTEntity {
         self.icon = icon
         self.color = color
         self.sortOrder = sortOrder
+        self.sortKey = sortKey
         self.updatedAt = updatedAt
         self.hlc = hlc
         self.deleted = deleted
@@ -394,6 +398,7 @@ public struct TodoItem: CRDTEntity {
     public var priority: TodoPriority
     public var dueDay: String?
     public var sortOrder: Int
+    public var sortKey: String?
     public var updatedAt: String
     public var hlc: String
     public var deleted: Bool
@@ -404,6 +409,7 @@ public struct TodoItem: CRDTEntity {
         case text, done, priority
         case dueDay = "due_day"
         case sortOrder = "sort_order"
+        case sortKey = "sort_key"
         case updatedAt = "updated_at"
         case hlc, deleted
     }
@@ -416,6 +422,7 @@ public struct TodoItem: CRDTEntity {
         priority: TodoPriority = .none,
         dueDay: String? = nil,
         sortOrder: Int = 0,
+        sortKey: String? = nil,
         updatedAt: String = DateKeys.isoUTC(),
         hlc: String = "",
         deleted: Bool = false
@@ -427,6 +434,7 @@ public struct TodoItem: CRDTEntity {
         self.priority = priority
         self.dueDay = dueDay
         self.sortOrder = sortOrder
+        self.sortKey = sortKey
         self.updatedAt = updatedAt
         self.hlc = hlc
         self.deleted = deleted
@@ -535,12 +543,20 @@ public struct AppState: Codable, Sendable, Equatable {
     }
 
     public var activeTodoLists: [TodoList] {
-        todoLists.filter { !$0.deleted }.sorted { $0.sortOrder < $1.sortOrder }
+        todoLists.filter { !$0.deleted }.sorted {
+            if let lk = $0.sortKey, !lk.isEmpty, let rk = $1.sortKey, !rk.isEmpty, lk != rk {
+                return lk < rk
+            }
+            return $0.sortOrder < $1.sortOrder
+        }
     }
 
     public var activeTodos: [TodoItem] {
         todos.filter { !$0.deleted }.sorted {
             if $0.done != $1.done { return !$0.done && $1.done }
+            if let lk = $0.sortKey, !lk.isEmpty, let rk = $1.sortKey, !rk.isEmpty, lk != rk {
+                return lk < rk
+            }
             if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
             return $0.updatedAt > $1.updatedAt
         }

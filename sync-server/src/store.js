@@ -33,6 +33,9 @@ export class DeltaStore {
     this.fsync = options.fsync ?? true;
     /** @type {Map<string, { latestSeq: number, deltas: Array<object> }>} */
     this.spaces = new Map();
+    /** @type {Map<string, object>} */
+    this.snapshots = new Map();
+    this.tmpCounter = 0;
     fs.mkdirSync(this.dataDir, { recursive: true });
   }
 
@@ -42,6 +45,14 @@ export class DeltaStore {
    */
   #filePath(spaceId) {
     return path.join(this.dataDir, `${spaceId}.jsonl`);
+  }
+
+  /**
+   * @param {string} spaceId
+   * @returns {string}
+   */
+  #snapshotPath(spaceId) {
+    return path.join(this.dataDir, `${spaceId}.snapshot.json`);
   }
 
   /**
@@ -158,5 +169,91 @@ export class DeltaStore {
       latest_seq: state.latestSeq,
       deltas,
     };
+  }
+
+  /**
+   * Persist the latest compacted encrypted snapshot for a space atomically
+   * via temp file + optional fsync + rename.
+   * @param {string} spaceId
+   * @param {{ device_id: string, base_seq: number, hlc: string, ciphertext: string, nonce: string, version: number }} input
+   * @returns {object}
+   */
+  saveSnapshot(spaceId, input) {
+    const receivedAt = new Date().toISOString();
+    const record = {
+      space_id: spaceId,
+      device_id: input.device_id,
+      base_seq: input.base_seq,
+      hlc: input.hlc,
+      ciphertext: input.ciphertext,
+      nonce: input.nonce,
+      version: input.version,
+      received_at: receivedAt,
+    };
+
+    const finalPath = this.#snapshotPath(spaceId);
+    this.tmpCounter += 1;
+    const tmpPath = `${finalPath}.${process.pid}.${this.tmpCounter}.tmp`;
+    const body = JSON.stringify(record);
+
+    const fd = fs.openSync(tmpPath, "w");
+    try {
+      fs.writeSync(fd, body, undefined, "utf8");
+      if (this.fsync) {
+        fs.fsyncSync(fd);
+      }
+      fs.closeSync(fd);
+      fs.renameSync(tmpPath, finalPath);
+    } catch (err) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // already closed
+      }
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // best-effort cleanup
+      }
+      throw err;
+    }
+
+    this.snapshots.set(spaceId, record);
+    return record;
+  }
+
+  /**
+   * Return the latest compacted snapshot for a space, or null if none exists.
+   * @param {string} spaceId
+   * @returns {object | null}
+   */
+  getSnapshot(spaceId) {
+    if (this.snapshots.has(spaceId)) {
+      return this.snapshots.get(spaceId);
+    }
+
+    const filePath = this.#snapshotPath(spaceId);
+    if (!fs.existsSync(filePath)) {
+      return null;
+    }
+
+    try {
+      const content = fs.readFileSync(filePath, "utf8");
+      const parsed = JSON.parse(content);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.base_seq === "number" &&
+        Number.isSafeInteger(parsed.base_seq) &&
+        parsed.base_seq >= 0
+      ) {
+        this.snapshots.set(spaceId, parsed);
+        return parsed;
+      }
+    } catch {
+      return null;
+    }
+
+    return null;
   }
 }

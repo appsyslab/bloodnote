@@ -462,6 +462,14 @@ public final class CompanionStore {
         }
     }
 
+    /// Single-row fractional-index reorder: computes a lexicographic `sortKey` strictly
+    /// between `after` and `before` and updates only the moved item.
+    public func reorderTodo(id: String, after: String?, before: String?) async {
+        guard var item = state.activeTodos.first(where: { $0.id == id }) else { return }
+        item.sortKey = FractionalIndex.between(after, before)
+        await updateTodo(item)
+    }
+
     public func addTodo(listId: String, text: String, priority: TodoPriority = .none, dueDay: String? = nil) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
